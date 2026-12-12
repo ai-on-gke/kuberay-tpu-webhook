@@ -9,6 +9,9 @@ spec:
         containers:
         - name: ray-head
           image: rayproject/ray:nightly-py312-tpu
+          env:
+          - name: RAY_AUTH_MODE
+            value: disabled
           resources:
             requests:
               cpu: "1"
@@ -25,6 +28,9 @@ spec:
         containers:
         - name: ray-worker-0
           image: rayproject/ray:nightly-py312-tpu
+          env:
+          - name: RAY_AUTH_MODE
+            value: disabled
           resources:
             requests:
               google.com/tpu: "2"
@@ -32,6 +38,9 @@ spec:
               google.com/tpu: "2"
         - name: ray-worker-1
           image: rayproject/ray:nightly-py312-tpu
+          env:
+          - name: RAY_AUTH_MODE
+            value: disabled
           resources:
             requests:
               google.com/tpu: "2"
