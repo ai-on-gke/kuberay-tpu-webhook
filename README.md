@@ -89,6 +89,97 @@ The webhook evaluates each `workerGroupSpec` against the following rules:
   * **Example:** If your node selector specifies a `2x2x2` topology (8 total chips) and your container requests `4` TPUs (`google.com/tpu: "4"`), your `numOfHosts` must be set to `2`.
 * **Subslice Ambiguity Validation:** If a subslice is requested via the `cloud.google.com/gke-tpu-slice-topology` annotation, the webhook verifies that the requested `numOfHosts` corresponds to a unique physical grouping (block, subblock, etc.) available in the targeted nodes. If the request is ambiguous or no grouping matches the host count, the cluster is rejected. Note that if there are no existing nodes in the targeted nodepool (such as during scale-up on GKE Autopilot), the RayCluster will be admitted with a warning to allow auto-provisioning/scale-up to trigger, but subslice scheduling and co-location guarantees will not work because the webhook cannot discover the node topology; in this case, the RayCluster must be re-created after the nodes are provisioned.
 
+## GKE Dynamic Slicing with `default-scheduler`
+
+When running a RayCluster on pre-created GKE Dynamic Slicing Slice custom resources with the default Kubernetes scheduler instead of Kueue Topology-Aware Scheduling or slice-scheduler, require `cloud.google.com/gke-tpu-slice` on the worker Pod template. Set it to a non-empty value in `nodeSelector`, or require it in every `nodeSelectorTerms` entry of required `nodeAffinity` using `In` with non-empty values or `Exists`.
+
+When that label is required and `cloud.google.com/gke-tpu-topology` matches the `cloud.google.com/gke-tpu-slice-topology` annotation, or the annotation is omitted, the webhook scopes injected pod affinity and anti-affinity to `cloud.google.com/gke-tpu-slice` instead of `cloud.google.com/gke-nodepool`. It also skips static subslice node discovery and validation. Any explicit `cloud.google.com/*` topology key set in required `podAffinity` takes precedence.
+
+Set `cloud.google.com/gke-tpu-topology` in `nodeSelector` to the active Slice topology:
+* For multi-host worker groups, omitting `cloud.google.com/gke-tpu-topology` when `cloud.google.com/gke-tpu-slice-topology` is set is rejected by validation so pods cannot land on a slice of a different shape.
+* Setting `cloud.google.com/gke-tpu-slice-topology` to a smaller shape than `cloud.google.com/gke-tpu-topology`, such as carving a 4x4x4 subslice out of a named 4x4x8 slice, keeps static subslice discovery.
+
+### Pinned Slice Example
+
+Pin a worker group to a specific active Slice custom resource with `nodeSelector`:
+
+```yaml
+workerGroupSpecs:
+  - groupName: slice-a
+    replicas: 1
+    numOfHosts: 2
+    template:
+      metadata:
+        annotations:
+          cloud.google.com/gke-tpu-slice-topology: 2x2x2
+      spec:
+        nodeSelector:
+          cloud.google.com/gke-tpu-accelerator: tpu7x
+          cloud.google.com/gke-tpu-topology: 2x2x2
+          cloud.google.com/gke-tpu-slice: my-slice-0
+        tolerations:
+          - key: google.com/tpu
+            operator: Equal
+            value: present
+            effect: NoSchedule
+        containers:
+          - name: ray-worker
+            image: rayproject/ray:nightly-py312-tpu
+            securityContext:
+              privileged: true
+            resources:
+              requests:
+                google.com/tpu: "4"
+              limits:
+                google.com/tpu: "4"
+```
+
+### Multi-Slice Example (`In` or `Exists`)
+
+Spread replicas of a worker group across multiple active Slice custom resources with required `nodeAffinity`. Each replica co-locates on one slice and repels other replicas onto separate slices:
+
+```yaml
+workerGroupSpecs:
+  - groupName: tpu-workers
+    replicas: 2
+    numOfHosts: 2
+    template:
+      metadata:
+        annotations:
+          cloud.google.com/gke-tpu-slice-topology: 2x2x2
+      spec:
+        nodeSelector:
+          cloud.google.com/gke-tpu-accelerator: tpu7x
+          cloud.google.com/gke-tpu-topology: 2x2x2
+        affinity:
+          nodeAffinity:
+            requiredDuringSchedulingIgnoredDuringExecution:
+              nodeSelectorTerms:
+                - matchExpressions:
+                    - key: cloud.google.com/gke-tpu-slice
+                      operator: In
+                      values:
+                        - my-slice-0
+                        - my-slice-1
+        tolerations:
+          - key: google.com/tpu
+            operator: Equal
+            value: present
+            effect: NoSchedule
+        containers:
+          - name: ray-worker
+            image: rayproject/ray:nightly-py312-tpu
+            securityContext:
+              privileged: true
+            resources:
+              requests:
+                google.com/tpu: "4"
+              limits:
+                google.com/tpu: "4"
+```
+
+To allow placement on any active slice matching the requested `cloud.google.com/gke-tpu-topology`, replace `operator: In` and `values` with `operator: Exists`.
+
 ## Install the KubeRay TPU Webhook from Source
 
 To install the KubeRay TPU webhook from source:

@@ -96,11 +96,8 @@ const (
 	gkeTPUAcceleratorLabel = gkeLabelPrefix + "gke-tpu-accelerator"
 	gkeNodePoolLabel       = gkeLabelPrefix + "gke-nodepool"
 
-	// GKE Dynamic Slicing node labels applied by slice-controller.
-	gkeTPUSliceLabel      = gkeLabelPrefix + "gke-tpu-slice"
-	gkeTPUPartitionPrefix = gkeLabelPrefix + "gke-tpu-partition-"
-	gkeTPUSliceIDPrefix   = gkeLabelPrefix + "gke-tpu-slice-"
-	gkeTPUIDSuffix        = "-id"
+	// GKE Dynamic Slicing: slice-controller sets this label to the Slice name on active Slice nodes.
+	gkeTPUSliceLabel = gkeLabelPrefix + "gke-tpu-slice"
 
 	// Topology labels.
 	gceTopologyBlockLabel    = gkeLabelPrefix + "gce-topology-block"
@@ -149,156 +146,43 @@ func getPodTopology(annotations, nodeSelector map[string]string) string {
 	return nodeSelector[tpuTopologyLabel]
 }
 
-// parsePositive3DDims parses a 2D ("2x4") or 3D ("2x2x2") topology string into normalized
-// positive 3D dimensions.
-func parsePositive3DDims(topology string) ([]int, bool) {
-	if topology == "" {
-		return nil, false
+// requiresNodeLabel returns true if every node podSpec can schedule to must carry key, either
+// via a non-empty nodeSelector entry or via In (with len(Values) > 0) or Exists in every required
+// nodeAffinity term (terms are ORed). Explicit In/non-empty checks also guard validateRayCluster,
+// which runs on the RayCluster CRD before Pod API validation.
+func requiresNodeLabel(podSpec *corev1.PodSpec, key string) bool {
+	if podSpec.NodeSelector[key] != "" {
+		return true
 	}
-	dims, err := getDimsFromTopology(topology)
-	if err != nil || len(dims) != 3 {
-		return nil, false
+	if podSpec.Affinity == nil || podSpec.Affinity.NodeAffinity == nil ||
+		podSpec.Affinity.NodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution == nil {
+		return false
 	}
-	for _, d := range dims {
-		if d <= 0 {
-			return nil, false
+	terms := podSpec.Affinity.NodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution.NodeSelectorTerms
+	for _, term := range terms {
+		if !slices.ContainsFunc(term.MatchExpressions, func(e corev1.NodeSelectorRequirement) bool {
+			return e.Key == key &&
+				((e.Operator == corev1.NodeSelectorOpIn && len(e.Values) > 0) ||
+					e.Operator == corev1.NodeSelectorOpExists)
+		}) {
+			return false
 		}
 	}
-	return dims, true
+	return len(terms) > 0
 }
 
-// parseDynamicSliceIDLabelDims extracts normalized 3D topology dimensions from GKE Dynamic Slicing
-// partition/slice ID labels ("cloud.google.com/gke-tpu-partition-<shape>-id" on tpu7x and
-// "cloud.google.com/gke-tpu-slice-<shape>-id" on v6e).
-func parseDynamicSliceIDLabelDims(key string) ([]int, bool) {
-	if !strings.HasSuffix(key, gkeTPUIDSuffix) {
-		return nil, false
+// targetsDynamicSlice returns true if the Pod runs on active GKE Dynamic Slicing slices chosen by
+// the default scheduler: it requires the slice label and does not ask for a static subslice of a
+// larger selected topology.
+func targetsDynamicSlice(annotations map[string]string, podSpec *corev1.PodSpec) bool {
+	if !requiresNodeLabel(podSpec, gkeTPUSliceLabel) {
+		return false
 	}
-	var shape string
-	switch {
-	case strings.HasPrefix(key, gkeTPUPartitionPrefix):
-		shape = strings.TrimSuffix(strings.TrimPrefix(key, gkeTPUPartitionPrefix), gkeTPUIDSuffix)
-	case strings.HasPrefix(key, gkeTPUSliceIDPrefix):
-		shape = strings.TrimSuffix(strings.TrimPrefix(key, gkeTPUSliceIDPrefix), gkeTPUIDSuffix)
-	default:
-		return nil, false
-	}
-	return parsePositive3DDims(shape)
-}
-
-// requiredNodeLabelKeys returns the sorted set of node label keys guaranteed to exist on every
-// candidate node matching podSpec via nodeSelector or required nodeAffinity. Because Kubernetes
-// ORs NodeSelectorTerms together, a nodeAffinity key is guaranteed only if every term requires it
-// via In (with non-empty values) or Exists.
-func requiredNodeLabelKeys(podSpec *corev1.PodSpec) []string {
-	seen := make(map[string]struct{}, len(podSpec.NodeSelector))
-	for k := range podSpec.NodeSelector {
-		seen[k] = struct{}{}
-	}
-	if podSpec.Affinity != nil &&
-		podSpec.Affinity.NodeAffinity != nil &&
-		podSpec.Affinity.NodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution != nil {
-		terms := podSpec.Affinity.NodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution.NodeSelectorTerms
-		if len(terms) > 0 {
-			var common map[string]struct{}
-			for i, term := range terms {
-				termKeys := make(map[string]struct{}, len(term.MatchExpressions))
-				for _, expr := range term.MatchExpressions {
-					if (expr.Operator == corev1.NodeSelectorOpIn && len(expr.Values) > 0) ||
-						expr.Operator == corev1.NodeSelectorOpExists {
-						termKeys[expr.Key] = struct{}{}
-					}
-				}
-				if i == 0 {
-					common = termKeys
-				} else {
-					for k := range common {
-						if _, ok := termKeys[k]; !ok {
-							delete(common, k)
-						}
-					}
-				}
-			}
-			for k := range common {
-				seen[k] = struct{}{}
-			}
-		}
-	}
-	return slices.Sorted(maps.Keys(seen))
-}
-
-// targetsDynamicSliceSelection returns true if podSpec explicitly selects a GKE Dynamic Slicing
-// Slice CR label or partition/slice topology ID label.
-func targetsDynamicSliceSelection(podSpec *corev1.PodSpec) bool {
-	for _, key := range requiredNodeLabelKeys(podSpec) {
-		if key == gkeTPUSliceLabel {
-			return true
-		}
-		if _, ok := parseDynamicSliceIDLabelDims(key); ok {
-			return true
-		}
-	}
-	return false
-}
-
-// resolveDynamicSliceTopologyKey inspects a Pod targeting GKE Dynamic Slicing via default-scheduler.
-// When targeted is true, topologyKey is the per-replica slice domain key (co-locating hosts of the
-// same replica within one slice/partition without blocking other slices in the shared PROVISION_ONLY
-// node pool), or "" when synthetic affinity should be skipped because a replica spans multiple
-// partitions (SuperSlice) or carves inside a larger parent slice/partition.
-func resolveDynamicSliceTopologyKey(pod *corev1.Pod, numOfHosts int) (topologyKey string, targeted bool) {
-	keys := requiredNodeLabelKeys(&pod.Spec)
-	chipsPerHost := getNumTPUChipsRequested(pod.Spec.Containers...)
-	targetDims, hasTargetDims := parsePositive3DDims(getPodTopology(pod.Annotations, pod.Spec.NodeSelector))
-
-	hasSliceLabel := false
-	hasAnyPartitionID := false
-	exactTopologyMatch := ""
-	hostCountMatch := ""
-
-	for _, key := range keys {
-		if key == gkeTPUSliceLabel {
-			hasSliceLabel = true
-			continue
-		}
-		dims, ok := parseDynamicSliceIDLabelDims(key)
-		if !ok {
-			continue
-		}
-		hasAnyPartitionID = true
-		if chipsPerHost > 0 {
-			hosts := max(calculateTotalChips(dims)/int(chipsPerHost), 1)
-			if hosts == numOfHosts {
-				if exactTopologyMatch == "" && hasTargetDims && slices.Equal(dims, targetDims) {
-					exactTopologyMatch = key
-				}
-				if hostCountMatch == "" {
-					hostCountMatch = key
-				}
-			}
-		}
-	}
-
-	if exactTopologyMatch != "" {
-		return exactTopologyMatch, true
-	}
-	if hostCountMatch != "" {
-		return hostCountMatch, true
-	}
-	if hasSliceLabel {
-		if parentTopo := pod.Spec.NodeSelector[tpuTopologyLabel]; parentTopo != "" && chipsPerHost > 0 {
-			if parentDims, ok := parsePositive3DDims(parentTopo); ok {
-				if max(calculateTotalChips(parentDims)/int(chipsPerHost), 1) > numOfHosts {
-					return "", true
-				}
-			}
-		}
-		return gkeTPUSliceLabel, true
-	}
-	if hasAnyPartitionID {
-		return "", true
-	}
-	return "", false
+	// Callers reject empty topology via getPodTopology. slice-controller sets gke-tpu-topology to
+	// the Slice shape, so matching it confines the Pod to slices of that shape; a different or
+	// missing value keeps static subslice handling.
+	subslice, subsliceRequested := annotations[tpuSubsliceTopologyAnnotation]
+	return !subsliceRequested || subslice == podSpec.NodeSelector[tpuTopologyLabel]
 }
 
 var (
@@ -660,77 +544,63 @@ func makeLabelSelectorRequirement(key string, op metav1.LabelSelectorOperator, v
 	}
 }
 
-// getExplicitGKETopologyKey returns the first user-configured GKE topology key in PodAffinity,
-// or "" if none is specified.
-func getExplicitGKETopologyKey(pod *corev1.Pod) string {
+// getGKETopologyKey returns the first GKE topology key found in the Pod's required podAffinity
+// (with explicit=true), defaulting to the nodepool key (with explicit=false) if none are found.
+func getGKETopologyKey(pod *corev1.Pod) (string, bool) {
+	// Use explicit user-configured podAffinity if present.
 	if pod.Spec.Affinity != nil && pod.Spec.Affinity.PodAffinity != nil {
 		for _, term := range pod.Spec.Affinity.PodAffinity.RequiredDuringSchedulingIgnoredDuringExecution {
 			if strings.HasPrefix(term.TopologyKey, gkeLabelPrefix) {
-				return term.TopologyKey
+				return term.TopologyKey, true
 			}
 		}
 	}
-	return ""
-}
-
-// getGKETopologyKey returns the first GKE topology key found in the Pod's affinity,
-// defaulting to the nodepool key if none are found.
-func getGKETopologyKey(pod *corev1.Pod) string {
-	if key := getExplicitGKETopologyKey(pod); key != "" {
-		return key
-	}
 
 	// Use GKE label mapping one pod set to a node pool by default.
-	return gkeNodePoolLabel
+	return gkeNodePoolLabel, false
 }
 
 // injectAffinity injects pod affinity and anti-affinity scheduling constraints using replicaIndex and cluster labels
 // to ensure TPU Pods from the same multi-host replica are co-located.
 func (t *TPUWebhookServer) injectAffinity(pod *corev1.Pod, replicaIndex int, numOfHosts int, workerGroupName string, patches *[]patch) error {
-	// Skip affinity and anti-affinity injection if the pod is managed by Kueue TAS, Dynamic Slicing, or slice-scheduler.
-	// Kueue TAS and slice-scheduler handle placement and assign exact hostnames, so injecting synthetic
-	// affinity rules interferes with topology-aware bin-packing and multi-worker-group architectures.
+	// Skip affinity and anti-affinity injection if the pod is managed by Kueue TAS (with or without
+	// Dynamic Slicing), skip-tpu-webhook-check, or slice-scheduler. Those controllers handle
+	// placement and assign exact hostnames, so injecting synthetic affinity interferes with them.
 	if isDynamicSlicingOrKueueTASManaged(pod.Annotations) || hasKueueTASSchedulingGate(pod) || pod.Spec.SchedulerName == sliceSchedulerName {
 		return nil
 	}
 
 	clusterName := pod.Labels[utils.RayClusterLabelKey]
-	var topologyKey string
-	if dsKey, dsTargeted := resolveDynamicSliceTopologyKey(pod, numOfHosts); dsTargeted {
-		if explicitKey := getExplicitGKETopologyKey(pod); explicitKey != "" {
-			topologyKey = explicitKey
-		} else if dsKey == "" {
-			return nil
-		} else {
-			topologyKey = dsKey
-		}
-	} else {
-		topologyKey = getGKETopologyKey(pod)
+	topologyKey, explicit := getGKETopologyKey(pod)
+	dynamicSlice := targetsDynamicSlice(pod.Annotations, &pod.Spec)
+	if dynamicSlice && !explicit {
+		// A node pool can hold several slices and a slice can span node pools, so scope to the slice.
+		topologyKey = gkeTPUSliceLabel
+	}
 
-		// On static node pools, attempt to discover a more specific topology key (host/subblock/block)
-		// when sub-slicing is requested.
-		if _, subsliceRequested := pod.Annotations[tpuSubsliceTopologyAnnotation]; subsliceRequested {
-			selector := labels.SelectorFromSet(pod.Spec.NodeSelector)
-			nodes, err := t.nodeLister.List(selector)
-			if err == nil && len(nodes) > 0 {
-				topology := buildTPUTopology(nodes)
-				if key, err := topology.subsliceAffinityKey(numOfHosts); err == nil {
-					topologyKey = key
-				} else {
-					// If no topologyKey could be identified despite nodes being
-					// available, the pod should be rejected with an error.
-					return fmt.Errorf("schedule pod for subslice on %d possible nodes not possible: %w", len(nodes), err)
-				}
-			} else if err != nil {
-				klog.V(0).ErrorS(err, "Cannot choose subslice affinity key, list nodes returned err")
-				return err
-			} else if len(nodes) == 0 {
-				klog.V(0).Info("Cannot choose subslice affinity key, no nodes exist for choose subslice affinity")
-				// This is not an error because the pod may need to be admitted to
-				// trigger scale up.
-				// It will almost certainly be scheduled incorrectly, but the
-				// RayCluster admission should have already warned the user.
+	// Discover a more specific GCE topology key (host/subblock/block, or nodepool if unambiguous)
+	// when carving a subslice and not targeting a whole Dynamic Slicing Slice CR.
+	if _, subsliceRequested := pod.Annotations[tpuSubsliceTopologyAnnotation]; subsliceRequested && !dynamicSlice {
+		selector := labels.SelectorFromSet(pod.Spec.NodeSelector)
+		nodes, err := t.nodeLister.List(selector)
+		if err == nil && len(nodes) > 0 {
+			topology := buildTPUTopology(nodes)
+			if key, err := topology.subsliceAffinityKey(numOfHosts); err == nil {
+				topologyKey = key
+			} else {
+				// If no topologyKey could be identified despite nodes being
+				// available, the pod should be rejected with an error.
+				return fmt.Errorf("schedule pod for subslice on %d possible nodes not possible: %w", len(nodes), err)
 			}
+		} else if err != nil {
+			klog.V(0).ErrorS(err, "Cannot choose subslice affinity key, list nodes returned err")
+			return err
+		} else if len(nodes) == 0 {
+			klog.V(0).Info("Cannot choose subslice affinity key, no nodes exist for choose subslice affinity")
+			// This is not an error because the pod may need to be admitted to
+			// trigger scale up.
+			// It will almost certainly be scheduled incorrectly, but the
+			// RayCluster admission should have already warned the user.
 		}
 	}
 
@@ -913,7 +783,7 @@ func (t *TPUWebhookServer) validateRayCluster(admissionReview *admissionv1.Admis
 		skipSubsliceCheck := clusterSubsliceWithKueue ||
 			workerGroupSubsliceWithKueue ||
 			workerGroupSpec.Template.Spec.SchedulerName == sliceSchedulerName ||
-			targetsDynamicSliceSelection(&workerGroupSpec.Template.Spec)
+			targetsDynamicSlice(workerGroupSpec.Template.Annotations, &workerGroupSpec.Template.Spec)
 		if subsliceRequested && !skipSubsliceCheck {
 			warning, admitErr, err := t.checkSubsliceAffinity(workerGroupSpec, desiredSubslice)
 			if err != nil {

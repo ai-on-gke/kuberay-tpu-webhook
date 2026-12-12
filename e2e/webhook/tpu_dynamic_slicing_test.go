@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	stdruntime "runtime"
+	"sort"
 	"strings"
 	"testing"
 	"time"
@@ -18,6 +19,7 @@ import (
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -31,10 +33,14 @@ const (
 	gkeSliceTopologyAnnotation    = "cloud.google.com/gke-tpu-slice-topology"
 	gkeTPUAcceleratorLabel        = "cloud.google.com/gke-tpu-accelerator"
 	gkeTPUTopologyLabel           = "cloud.google.com/gke-tpu-topology"
+	gkeTPUSliceLabel              = "cloud.google.com/gke-tpu-slice"
 	gkeNodePoolLabel              = "cloud.google.com/gke-nodepool"
 	gceTopologyBlockLabel         = "cloud.google.com/gce-topology-block"
 	gkePartition4x4x4IDLabel      = "cloud.google.com/gke-tpu-partition-4x4x4-id"
+	gkePartition2x2x2IDLabel      = "cloud.google.com/gke-tpu-partition-2x2x2-id"
+	gkePartition2x2x2StateLabel   = "cloud.google.com/gke-tpu-partition-2x2x2-state"
 	skipTPUWebhookCheckAnnotation = "cloud.google.com/skip-tpu-webhook-check"
+	sliceRetryOnFailureAnnotation = "slice.gke.io/retry-on-failure"
 
 	// Kueue labels and TAS annotations.
 	kueueQueueLabel                             = "kueue.x-k8s.io/queue-name"
@@ -232,18 +238,10 @@ func waitForClusterCleanupWithContext(ctx context.Context, t *testing.T, ownerKi
 	}
 }
 
-// createRayClusterFromManifest loads a RayCluster YAML manifest, creates it in testNamespace,
-// registers automatic cleanup, and returns the mutated RayCluster stored on the API server.
-func createRayClusterFromManifest(t *testing.T, relativePath string) *rayv1.RayCluster {
+// applyAndCleanupRayCluster deletes any stale RayCluster with cluster.Name, creates cluster
+// in testNamespace, registers cleanup, and returns the API-server-mutated RayCluster.
+func applyAndCleanupRayCluster(t *testing.T, cluster *rayv1.RayCluster) *rayv1.RayCluster {
 	t.Helper()
-	ensureLocalQueue(t)
-
-	cluster := loadManifest(t, relativePath)
-	cluster.Namespace = testNamespace
-	cluster.Labels = applyQueueOverride(cluster.Labels)
-	applyRayImageOverride(cluster)
-
-	// Clean up any leftover cluster with the same name before creating.
 	_ = dynamicClient.Resource(rayClusterGVR).Namespace(testNamespace).
 		Delete(t.Context(), cluster.Name, metav1.DeleteOptions{})
 	waitForClusterCleanup(t, "RayCluster", cluster.Name)
@@ -251,7 +249,7 @@ func createRayClusterFromManifest(t *testing.T, relativePath string) *rayv1.RayC
 	unstructuredObj, err := runtime.DefaultUnstructuredConverter.ToUnstructured(cluster)
 	require.NoError(t, err, "Failed converting RayCluster to unstructured")
 
-	t.Logf("Creating RayCluster %s/%s from %s...", testNamespace, cluster.Name, relativePath)
+	t.Logf("Creating RayCluster %s/%s...", testNamespace, cluster.Name)
 	createdUnstruct, err := dynamicClient.Resource(rayClusterGVR).Namespace(testNamespace).
 		Create(t.Context(), &unstructured.Unstructured{Object: unstructuredObj}, metav1.CreateOptions{})
 	require.NoError(t, err, "Failed creating RayCluster %s", cluster.Name)
@@ -269,6 +267,21 @@ func createRayClusterFromManifest(t *testing.T, relativePath string) *rayv1.RayC
 	err = runtime.DefaultUnstructuredConverter.FromUnstructured(createdUnstruct.Object, &createdCluster)
 	require.NoError(t, err, "Failed converting created unstructured object back to RayCluster")
 	return &createdCluster
+}
+
+// createRayClusterFromManifest loads a RayCluster YAML manifest, creates it in testNamespace,
+// registers automatic cleanup, and returns the mutated RayCluster stored on the API server.
+func createRayClusterFromManifest(t *testing.T, relativePath string) *rayv1.RayCluster {
+	t.Helper()
+	ensureLocalQueue(t)
+
+	cluster := loadManifest(t, relativePath)
+	cluster.Namespace = testNamespace
+	cluster.Labels = applyQueueOverride(cluster.Labels)
+	applyRayImageOverride(cluster)
+
+	t.Logf("Loading RayCluster %s/%s from %s...", testNamespace, cluster.Name, relativePath)
+	return applyAndCleanupRayCluster(t, cluster)
 }
 
 func loadRayJobManifest(t *testing.T, relativePath string) *rayv1.RayJob {
@@ -358,6 +371,19 @@ func findSlicesForWorkload(ctx context.Context, workloadName string) ([]unstruct
 	return matched, nil
 }
 
+func isSliceReady(s *unstructured.Unstructured) (bool, string) {
+	conds, _, _ := unstructured.NestedSlice(s.Object, "status", "conditions")
+	for _, c := range conds {
+		cm, ok := c.(map[string]any)
+		if !ok || cm["type"] != "Ready" {
+			continue
+		}
+		reason, _ := cm["reason"].(string)
+		return cm["status"] == "True", reason
+	}
+	return false, ""
+}
+
 // waitForSlicesActive polls until expectedCount Slice CRs for workloadName exist and have Ready=True.
 func waitForSlicesActive(
 	t *testing.T, workloadName string, expectedCount int, timeout time.Duration,
@@ -378,23 +404,9 @@ func waitForSlicesActive(
 			}
 
 			allReady := true
-			for _, s := range matched {
-				conds, _, _ := unstructured.NestedSlice(s.Object, "status", "conditions")
-				ready := false
-				reason := ""
-				for _, c := range conds {
-					cm, ok := c.(map[string]any)
-					if !ok {
-						continue
-					}
-					if cm["type"] == "Ready" {
-						reason, _ = cm["reason"].(string)
-						if cm["status"] == "True" {
-							ready = true
-						}
-					}
-				}
-				t.Logf("Slice %s: Ready=%t (reason=%s)", s.GetName(), ready, reason)
+			for i := range matched {
+				ready, reason := isSliceReady(&matched[i])
+				t.Logf("Slice %s: Ready=%t (reason=%s)", matched[i].GetName(), ready, reason)
 				if !ready {
 					allReady = false
 				}
@@ -457,6 +469,67 @@ func assertTorchTpuEnvsForV7x(
 		"Unexpected number of endpoints in TORCH_TPU_SLICEBUILDER_ADDRESSES")
 }
 
+func execPythonCheckInPod(t *testing.T, headPod *corev1.Pod, remotePath, script, expectedMarker string) {
+	t.Helper()
+	writeCmd := []string{"bash", "-c", "cat << 'EOF' > " + remotePath + "\n" + script + "\nEOF\n"}
+	stdout, stderr, err := execCommandInPod(t, headPod.Name, headPod.Spec.Containers[0].Name, writeCmd)
+	require.NoError(t, err, "Failed writing JAX check script to head pod (stdout=%q, stderr=%q)", stdout, stderr)
+
+	stdout, stderr, err = execCommandInPod(
+		t, headPod.Name, headPod.Spec.Containers[0].Name, []string{"python3", remotePath})
+	require.NoError(t, err, "Distributed JAX check failed (stdout=%q, stderr=%q)", stdout, stderr)
+	t.Logf("JAX check output:\n%s", stdout)
+	assert.Contains(t, stdout, expectedMarker)
+}
+
+const jaxWorkerRemoteDef = `
+@ray.remote(num_cpus=0, resources={"TPU": chips_per_host})
+def check_jax_worker():
+    import socket
+    import time
+    import jax
+    import jax.numpy as jnp
+    worker_id = os.environ.get("TPU_WORKER_ID")
+    tpu_name = os.environ.get("TPU_NAME")
+    assert worker_id is not None, "TPU_WORKER_ID missing"
+    assert tpu_name is not None, "TPU_NAME missing"
+
+    hostnames = os.environ.get("TPU_WORKER_HOSTNAMES", "")
+    if hostnames and hostnames != "localhost":
+        for peer_host in hostnames.split(","):
+            dns_deadline = time.monotonic() + 30
+            while True:
+                try:
+                    socket.getaddrinfo(peer_host, None)
+                    break
+                except socket.gaierror:
+                    if time.monotonic() >= dns_deadline:
+                        raise
+                    time.sleep(1)
+
+    jax.distributed.initialize()
+    global_devs = jax.device_count()
+    local_devs = jax.local_device_count()
+    assert global_devs == expected_global_devices, (
+        f"Expected {expected_global_devices} global devices, got {global_devs}"
+    )
+    assert local_devs == expected_local_devices, (
+        f"Expected {expected_local_devices} local devices, got {local_devs}"
+    )
+
+    x = jax.random.normal(jax.random.PRNGKey(0), (1024, 1024), dtype=jnp.bfloat16)
+    y = jax.random.normal(jax.random.PRNGKey(1), (1024, 1024), dtype=jnp.bfloat16)
+    z = jnp.matmul(x, y)
+    z.block_until_ready()
+    return {
+        "hostname": os.uname().nodename,
+        "worker_id": int(worker_id),
+        "tpu_name": tpu_name,
+        "global_devices": global_devs,
+        "local_devices": local_devs,
+    }
+`
+
 // runDistributedJAXCheck uploads and runs a Python script on the Ray head pod that
 // schedules a Ray task on every TPU worker host in the slice and runs jax.distributed.initialize() + matmul.
 // On TPU7x (dual-chiplet TensorNode), each TPU chip exposes 2 JAX devices, so expectedLocalDevices = chipsPerHost * 2
@@ -483,36 +556,7 @@ assert len(tpu_nodes) == num_hosts, f"Expected {num_hosts} TPU nodes in Ray, got
 
 pg = placement_group([{"TPU": chips_per_host} for _ in range(num_hosts)], strategy="STRICT_SPREAD")
 ray.get(pg.ready(), timeout=60)
-
-@ray.remote(num_cpus=0, resources={"TPU": chips_per_host})
-def check_jax_worker():
-    import jax
-    import jax.numpy as jnp
-    worker_id = os.environ.get("TPU_WORKER_ID")
-    tpu_name = os.environ.get("TPU_NAME")
-    assert worker_id is not None, "TPU_WORKER_ID missing"
-    assert tpu_name is not None, "TPU_NAME missing"
-
-    jax.distributed.initialize()
-    global_devs = jax.device_count()
-    local_devs = jax.local_device_count()
-    assert global_devs == expected_global_devices, (
-        f"Expected {expected_global_devices} global devices, got {global_devs}"
-    )
-    assert local_devs == expected_local_devices, f"Expected {expected_local_devices} local devices, got {local_devs}"
-
-    x = jax.random.normal(jax.random.PRNGKey(0), (1024, 1024), dtype=jnp.bfloat16)
-    y = jax.random.normal(jax.random.PRNGKey(1), (1024, 1024), dtype=jnp.bfloat16)
-    z = jnp.matmul(x, y)
-    z.block_until_ready()
-    return {
-        "hostname": os.uname().nodename,
-        "worker_id": worker_id,
-        "tpu_name": tpu_name,
-        "global_devices": global_devs,
-        "local_devices": local_devs,
-    }
-
+%s
 tasks = [
     check_jax_worker.options(
         scheduling_strategy=PlacementGroupSchedulingStrategy(placement_group=pg, placement_group_bundle_index=i)
@@ -521,22 +565,13 @@ tasks = [
 ]
 results = ray.get(tasks, timeout=180)
 print("JAX worker results:", results)
-worker_ids = sorted(int(r["worker_id"]) for r in results)
+worker_ids = sorted(r["worker_id"] for r in results)
 assert worker_ids == list(range(num_hosts)), f"Unexpected worker IDs: {worker_ids}"
 print("DYNAMIC_SLICING_JAX_CHECK_PASSED")
-`, numHosts, chipsPerHost, expectedLocalDevices, expectedGlobalDevices)
-
-	remotePath := "/tmp/verify_ds_jax.py"
-	writeCmd := []string{"bash", "-c", "cat << 'EOF' > " + remotePath + "\n" + script + "\nEOF\n"}
-	stdout, stderr, err := execCommandInPod(t, headPod.Name, headPod.Spec.Containers[0].Name, writeCmd)
-	require.NoError(t, err, "Failed writing JAX check script to head pod (stdout=%q, stderr=%q)", stdout, stderr)
+`, numHosts, chipsPerHost, expectedLocalDevices, expectedGlobalDevices, jaxWorkerRemoteDef)
 
 	t.Logf("Executing distributed JAX check across %d hosts (%d global devices)...", numHosts, expectedGlobalDevices)
-	stdout, stderr, err = execCommandInPod(
-		t, headPod.Name, headPod.Spec.Containers[0].Name, []string{"python3", remotePath})
-	require.NoError(t, err, "Distributed JAX check failed (stdout=%q, stderr=%q)", stdout, stderr)
-	t.Logf("JAX check output:\n%s", stdout)
-	assert.Contains(t, stdout, "DYNAMIC_SLICING_JAX_CHECK_PASSED")
+	execPythonCheckInPod(t, headPod, "/tmp/verify_ds_jax.py", script, "DYNAMIC_SLICING_JAX_CHECK_PASSED")
 }
 
 // TestDynamicSlicing_RayClusterValidation tests admission control interactions between
@@ -1256,4 +1291,529 @@ func mapKeys(m map[string]bool) []string {
 		keys = append(keys, k)
 	}
 	return keys
+}
+
+func isNodeReady(n *corev1.Node) bool {
+	if n.Spec.Unschedulable {
+		return false
+	}
+	for _, cond := range n.Status.Conditions {
+		if cond.Type == corev1.NodeReady {
+			return cond.Status == corev1.ConditionTrue
+		}
+	}
+	return false
+}
+
+// findFreeHealthy2x2x2Partitions returns up to count deterministic, healthy 2x2x2 partition IDs
+// on ready, schedulable TPU7x nodes not claimed by any existing Slice CR.
+func findFreeHealthy2x2x2Partitions(t *testing.T, count int) []string {
+	t.Helper()
+	claimedPartitions := make(map[string]bool)
+	existingSlices, err := dynamicClient.Resource(sliceGVR).List(t.Context(), metav1.ListOptions{})
+	require.NoError(t, err, "Failed listing existing Slice CRs")
+	for _, s := range existingSlices.Items {
+		partIDs, _, _ := unstructured.NestedStringSlice(s.Object, "spec", "partitionIds")
+		for _, id := range partIDs {
+			claimedPartitions[id] = true
+		}
+	}
+
+	selector := fmt.Sprintf("%s=tpu7x,%s=HEALTHY", gkeTPUAcceleratorLabel, gkePartition2x2x2StateLabel)
+	nodes, err := clientset.CoreV1().Nodes().List(t.Context(), metav1.ListOptions{
+		LabelSelector: selector,
+	})
+	require.NoError(t, err, "Failed listing healthy TPU7x 2x2x2 nodes")
+
+	hostsByPartition := make(map[string]int)
+	for i := range nodes.Items {
+		n := &nodes.Items[i]
+		if !isNodeReady(n) || n.Labels[gkeTPUSliceLabel] != "" {
+			continue
+		}
+		partID := n.Labels[gkePartition2x2x2IDLabel]
+		if partID != "" && !claimedPartitions[partID] {
+			hostsByPartition[partID]++
+		}
+	}
+
+	var free []string
+	for partID, hosts := range hostsByPartition {
+		if hosts >= 2 {
+			free = append(free, partID)
+		}
+	}
+	sort.Strings(free)
+	require.GreaterOrEqual(
+		t, len(free), count,
+		"Expected at least %d free healthy 2x2x2 partitions without an active Slice CR, found %d",
+		count, len(free),
+	)
+	return free[:count]
+}
+
+func deleteSliceAndWait(ctx context.Context, sliceName string) error {
+	err := dynamicClient.Resource(sliceGVR).Delete(ctx, sliceName, metav1.DeleteOptions{})
+	if err != nil && !apierrors.IsNotFound(err) {
+		return err
+	}
+	return wait.PollUntilContextTimeout(
+		ctx, 5*time.Second, 4*time.Minute, true, func(ctx context.Context) (bool, error) {
+			_, err := dynamicClient.Resource(sliceGVR).Get(ctx, sliceName, metav1.GetOptions{})
+			if apierrors.IsNotFound(err) {
+				return true, nil
+			}
+			return false, err
+		})
+}
+
+// createStandaloneSlice creates a cluster-scoped Slice CR for a single 2x2x2 partition, registers
+// cleanup to delete and wait for full deformation, and waits until the Slice is Ready=True and its
+// nodes carry cloud.google.com/gke-tpu-slice=<name>.
+func createStandaloneSlice(t *testing.T, sliceName, partitionID string) {
+	t.Helper()
+	sliceObj := &unstructured.Unstructured{
+		Object: map[string]any{
+			"apiVersion": "accelerator.gke.io/v1beta1",
+			"kind":       "Slice",
+			"metadata": map[string]any{
+				"name": sliceName,
+				"annotations": map[string]any{
+					sliceRetryOnFailureAnnotation: "true",
+				},
+			},
+			"spec": map[string]any{
+				"type":         "tpu7x",
+				"topology":     "2x2x2",
+				"partitionIds": []any{partitionID},
+			},
+		},
+	}
+
+	t.Logf("Creating standalone Slice CR %s on 2x2x2 partition %s...", sliceName, partitionID)
+	_, err := dynamicClient.Resource(sliceGVR).Create(t.Context(), sliceObj, metav1.CreateOptions{})
+	require.NoError(t, err, "Failed creating Slice CR %s", sliceName)
+
+	t.Cleanup(func() {
+		cleanupCtx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+		defer cancel()
+		t.Logf("Deleting standalone Slice CR %s...", sliceName)
+		assert.NoError(t, deleteSliceAndWait(cleanupCtx, sliceName), "Failed cleaning up Slice %s", sliceName)
+	})
+
+	err = wait.PollUntilContextTimeout(
+		t.Context(), 5*time.Second, 6*time.Minute, true, func(ctx context.Context) (bool, error) {
+			s, err := dynamicClient.Resource(sliceGVR).Get(ctx, sliceName, metav1.GetOptions{})
+			if err != nil {
+				return false, err
+			}
+			ready, reason := isSliceReady(s)
+			if !ready {
+				t.Logf("Waiting for Slice %s to become ACTIVE (reason=%q)...", sliceName, reason)
+				return false, nil
+			}
+			nodeList, err := clientset.CoreV1().Nodes().List(ctx, metav1.ListOptions{
+				LabelSelector: fmt.Sprintf("%s=%s,%s=2x2x2", gkeTPUSliceLabel, sliceName, gkeTPUTopologyLabel),
+			})
+			if err != nil {
+				return false, err
+			}
+			if len(nodeList.Items) < 2 {
+				t.Logf("Slice %s Ready (%s), waiting for 2 labeled nodes (have %d)...",
+					sliceName, reason, len(nodeList.Items))
+				return false, nil
+			}
+			return true, nil
+		})
+	require.NoError(t, err, "Timed out waiting for Slice %s to become ACTIVE with labeled nodes", sliceName)
+}
+
+func rayTPU7xImage() string {
+	if override := os.Getenv("RAY_TPU7X_IMAGE"); override != "" {
+		return override
+	}
+	return "rayproject/ray:nightly-py312-tpu"
+}
+
+func makeDefaultSchedulerDSRayCluster(
+	name string, workerGroups []rayv1.WorkerGroupSpec,
+) *rayv1.RayCluster {
+	// Ray nightly images enable token auth by default; disable it so in-pod scripts reach GCS.
+	authEnv := []corev1.EnvVar{{Name: "RAY_AUTH_MODE", Value: "disabled"}}
+
+	return &rayv1.RayCluster{
+		TypeMeta: metav1.TypeMeta{
+			APIVersion: "ray.io/v1",
+			Kind:       "RayCluster",
+		},
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      name,
+			Namespace: testNamespace,
+		},
+		Spec: rayv1.RayClusterSpec{
+			HeadGroupSpec: rayv1.HeadGroupSpec{
+				RayStartParams: map[string]string{},
+				Template: corev1.PodTemplateSpec{
+					Spec: corev1.PodSpec{
+						Containers: []corev1.Container{
+							{
+								Name:  "ray-head",
+								Image: rayTPU7xImage(),
+								Env:   authEnv,
+								Resources: corev1.ResourceRequirements{
+									Requests: corev1.ResourceList{
+										corev1.ResourceCPU:    resource.MustParse("1"),
+										corev1.ResourceMemory: resource.MustParse("4Gi"),
+									},
+									Limits: corev1.ResourceList{
+										corev1.ResourceCPU:    resource.MustParse("1"),
+										corev1.ResourceMemory: resource.MustParse("4Gi"),
+									},
+								},
+							},
+						},
+					},
+				},
+			},
+			WorkerGroupSpecs: workerGroups,
+		},
+	}
+}
+
+func makeDefaultSchedulerTPUWorkerGroup(
+	groupName string,
+	replicas int32,
+	annotations, nodeSelector map[string]string,
+	affinity *corev1.Affinity,
+) rayv1.WorkerGroupSpec {
+	privileged := true
+	minReplicas := replicas
+	maxReplicas := replicas
+	return rayv1.WorkerGroupSpec{
+		GroupName:      groupName,
+		Replicas:       &replicas,
+		MinReplicas:    &minReplicas,
+		MaxReplicas:    &maxReplicas,
+		NumOfHosts:     2,
+		RayStartParams: map[string]string{},
+		Template: corev1.PodTemplateSpec{
+			ObjectMeta: metav1.ObjectMeta{Annotations: annotations},
+			Spec: corev1.PodSpec{
+				NodeSelector: nodeSelector,
+				Affinity:     affinity,
+				Tolerations: []corev1.Toleration{
+					{
+						Key:      "google.com/tpu",
+						Operator: corev1.TolerationOpEqual,
+						Value:    "present",
+						Effect:   corev1.TaintEffectNoSchedule,
+					},
+				},
+				Containers: []corev1.Container{
+					{
+						Name:            "ray-worker",
+						Image:           rayTPU7xImage(),
+						Env:             []corev1.EnvVar{{Name: "RAY_AUTH_MODE", Value: "disabled"}},
+						SecurityContext: &corev1.SecurityContext{Privileged: &privileged},
+						Resources: corev1.ResourceRequirements{
+							Requests: corev1.ResourceList{
+								corev1.ResourceName("google.com/tpu"): resource.MustParse("4"),
+							},
+							Limits: corev1.ResourceList{
+								corev1.ResourceName("google.com/tpu"): resource.MustParse("4"),
+							},
+						},
+					},
+				},
+			},
+		},
+	}
+}
+
+func assertSliceAffinityKey(t *testing.T, pod *corev1.Pod) {
+	t.Helper()
+	require.NotNil(t, pod.Spec.Affinity, "Pod %s missing Affinity", pod.Name)
+	require.NotNil(t, pod.Spec.Affinity.PodAffinity, "Pod %s missing PodAffinity", pod.Name)
+	require.Len(t, pod.Spec.Affinity.PodAffinity.RequiredDuringSchedulingIgnoredDuringExecution, 1)
+	assert.Equal(
+		t, gkeTPUSliceLabel,
+		pod.Spec.Affinity.PodAffinity.RequiredDuringSchedulingIgnoredDuringExecution[0].TopologyKey,
+		"Pod %s PodAffinity TopologyKey must be %s", pod.Name, gkeTPUSliceLabel,
+	)
+	require.NotNil(t, pod.Spec.Affinity.PodAntiAffinity, "Pod %s missing PodAntiAffinity", pod.Name)
+	require.Len(t, pod.Spec.Affinity.PodAntiAffinity.RequiredDuringSchedulingIgnoredDuringExecution, 2)
+	for _, term := range pod.Spec.Affinity.PodAntiAffinity.RequiredDuringSchedulingIgnoredDuringExecution {
+		assert.Equal(
+			t, gkeTPUSliceLabel, term.TopologyKey,
+			"Pod %s PodAntiAffinity TopologyKey must be %s", pod.Name, gkeTPUSliceLabel,
+		)
+	}
+}
+
+// runDistributedJAXCheckPerSlice verifies Ray GCS registration and runs jax.distributed.initialize()
+// plus a matmul across every independent 2x2x2 TPU7x slice in a multi-group or multi-replica RayCluster.
+func runDistributedJAXCheckPerSlice(t *testing.T, headPod *corev1.Pod, expectedSlices, hostsPerSlice int) {
+	t.Helper()
+	const chipsPerHost = 4
+	const expectedLocalDevices = 8
+	expectedGlobalDevices := hostsPerSlice * expectedLocalDevices
+	totalHosts := expectedSlices * hostsPerSlice
+	script := fmt.Sprintf(`import collections
+import os
+import time
+import ray
+from ray.util.scheduling_strategies import NodeAffinitySchedulingStrategy
+
+deadline = time.monotonic() + 120
+while True:
+    try:
+        ray.init(address="auto", ignore_reinit_error=True)
+        break
+    except Exception:
+        if time.monotonic() >= deadline:
+            raise
+        time.sleep(2)
+
+expected_slices = %d
+hosts_per_slice = %d
+total_hosts = %d
+chips_per_host = %d
+expected_local_devices = %d
+expected_global_devices = %d
+
+tpu_nodes = []
+while True:
+    tpu_nodes = [
+        n for n in ray.nodes()
+        if n.get("Alive") and n.get("Resources", {}).get("TPU", 0) >= chips_per_host
+    ]
+    if len(tpu_nodes) >= total_hosts or time.monotonic() >= deadline:
+        break
+    time.sleep(2)
+print(f"Discovered {len(tpu_nodes)} alive TPU nodes in Ray GCS")
+assert len(tpu_nodes) == total_hosts, f"Expected {total_hosts} TPU nodes in Ray, got {len(tpu_nodes)}"
+%s
+tasks = [
+    check_jax_worker.options(
+        scheduling_strategy=NodeAffinitySchedulingStrategy(node_id=n["NodeID"], soft=False)
+    ).remote()
+    for n in tpu_nodes
+]
+results = ray.get(tasks, timeout=240)
+print("JAX worker results:", results)
+
+by_slice = collections.defaultdict(list)
+for r in results:
+    by_slice[r["tpu_name"]].append(r["worker_id"])
+
+assert len(by_slice) == expected_slices, f"Expected {expected_slices} slices, got {dict(by_slice)}"
+for name, wids in by_slice.items():
+    assert sorted(wids) == list(range(hosts_per_slice)), f"Slice {name} worker IDs mismatch: {wids}"
+print("DYNAMIC_SLICING_DEFAULT_SCHEDULER_JAX_PASSED")
+`, expectedSlices, hostsPerSlice, totalHosts, chipsPerHost, expectedLocalDevices, expectedGlobalDevices,
+		jaxWorkerRemoteDef)
+
+	t.Logf("Executing distributed JAX check across %d slices (%d hosts total)...", expectedSlices, totalHosts)
+	execPythonCheckInPod(
+		t, headPod, "/tmp/verify_ds_default_sched_jax.py", script, "DYNAMIC_SLICING_DEFAULT_SCHEDULER_JAX_PASSED",
+	)
+}
+
+// TestDynamicSlicing_DefaultScheduler verifies standalone GKE Dynamic Slicing with Kubernetes
+// default-scheduler (no Kueue TAS, no slice-scheduler): it provisions two real 2x2x2 Slice CRs,
+// deploys pinned two-group and multi-slice (In and Exists) RayClusters, checks slice-scoped
+// affinity and distinct slice placement, runs distributed JAX, and cleans up all resources.
+func TestDynamicSlicing_DefaultScheduler(t *testing.T) {
+	slicePrefix := testNamespace
+	if len(slicePrefix) > 24 {
+		slicePrefix = strings.TrimRight(slicePrefix[:24], "-")
+	}
+	slice0 := fmt.Sprintf("ds-defsched-%s-0", slicePrefix)
+	slice1 := fmt.Sprintf("ds-defsched-%s-1", slicePrefix)
+
+	// Clean up leftover Slice CRs from any aborted prior run before searching for free partitions.
+	require.NoError(t, deleteSliceAndWait(t.Context(), slice0))
+	require.NoError(t, deleteSliceAndWait(t.Context(), slice1))
+
+	partIDs := findFreeHealthy2x2x2Partitions(t, 2)
+	createStandaloneSlice(t, slice0, partIDs[0])
+	createStandaloneSlice(t, slice1, partIDs[1])
+
+	t.Run("ValidationRejectsMissingTopologyAndHostMismatch", func(t *testing.T) {
+		missingTopo := makeDefaultSchedulerDSRayCluster("tpu7x-ds-defsched-no-topo", []rayv1.WorkerGroupSpec{
+			makeDefaultSchedulerTPUWorkerGroup(
+				"wg", 1,
+				map[string]string{gkeSliceTopologyAnnotation: "2x2x2"},
+				map[string]string{
+					gkeTPUAcceleratorLabel: "tpu7x",
+					gkeTPUSliceLabel:       slice0,
+				},
+				nil,
+			),
+		})
+		assertRayClusterRejected(
+			t, missingTopo,
+			`must specify parent topology "cloud.google.com/gke-tpu-topology" in nodeSelector`,
+		)
+
+		mismatch := makeDefaultSchedulerDSRayCluster("tpu7x-ds-defsched-bad-hosts", []rayv1.WorkerGroupSpec{
+			makeDefaultSchedulerTPUWorkerGroup(
+				"wg", 1,
+				map[string]string{gkeSliceTopologyAnnotation: "2x2x2"},
+				map[string]string{
+					gkeTPUAcceleratorLabel: "tpu7x",
+					gkeTPUTopologyLabel:    "2x2x2",
+					gkeTPUSliceLabel:       slice0,
+				},
+				nil,
+			),
+		})
+		mismatch.Spec.WorkerGroupSpecs[0].NumOfHosts = 4
+		assertRayClusterRejected(t, mismatch, errTopologyMismatch)
+	})
+
+	t.Run("PinnedTwoGroup", func(t *testing.T) {
+		clusterName := "tpu7x-ds-defsched-pinned"
+		cluster := makeDefaultSchedulerDSRayCluster(clusterName, []rayv1.WorkerGroupSpec{
+			makeDefaultSchedulerTPUWorkerGroup(
+				"slice-a", 1,
+				nil,
+				map[string]string{
+					gkeTPUAcceleratorLabel: "tpu7x",
+					gkeTPUTopologyLabel:    "2x2x2",
+					gkeTPUSliceLabel:       slice0,
+				},
+				nil,
+			),
+			makeDefaultSchedulerTPUWorkerGroup(
+				"slice-b", 1,
+				map[string]string{gkeSliceTopologyAnnotation: "2x2x2"},
+				map[string]string{
+					gkeTPUAcceleratorLabel: "tpu7x",
+					gkeTPUTopologyLabel:    "2x2x2",
+					gkeTPUSliceLabel:       slice1,
+				},
+				nil,
+			),
+		})
+		applyAndCleanupRayCluster(t, cluster)
+
+		headPod := waitForAllPodsRunning(t, clusterName, 4, 6*time.Minute)
+		pods := waitForPods(t, getLabelSelector(t, clusterName), 5)
+
+		countsByGroup := make(map[string]int)
+		for _, pod := range pods.Items {
+			if pod.Labels[utils.RayNodeTypeLabelKey] != rayNodeTypeWorker {
+				continue
+			}
+			group := pod.Labels[utils.RayNodeGroupLabelKey]
+			countsByGroup[group]++
+
+			assertSliceAffinityKey(t, &pod)
+			assertCommonTPUEnvVars(t, pod.Spec.Containers[0].Env)
+			assertTorchTpuEnvsForV7x(t, pod.Spec.Containers[0].Env, "2,2,2,2", 2, 4)
+
+			require.NotEmpty(t, pod.Spec.NodeName, "Pod %s missing NodeName", pod.Name)
+			node, err := clientset.CoreV1().Nodes().Get(t.Context(), pod.Spec.NodeName, metav1.GetOptions{})
+			require.NoError(t, err)
+			expectedSlice := slice0
+			if group == "slice-b" {
+				expectedSlice = slice1
+			}
+			assert.Equal(t, expectedSlice, node.Labels[gkeTPUSliceLabel],
+				"Pod %s in group %s landed on wrong slice", pod.Name, group)
+		}
+		assert.Equal(t, 2, countsByGroup["slice-a"])
+		assert.Equal(t, 2, countsByGroup["slice-b"])
+
+		runDistributedJAXCheckPerSlice(t, headPod, 2, 2)
+	})
+
+	for _, tc := range []struct {
+		name     string
+		cluster  string
+		req      corev1.NodeSelectorRequirement
+		isInCase bool
+	}{
+		{
+			name:    "MultiSliceIn",
+			cluster: "tpu7x-ds-defsched-ms-in",
+			req: corev1.NodeSelectorRequirement{
+				Key:      gkeTPUSliceLabel,
+				Operator: corev1.NodeSelectorOpIn,
+				Values:   []string{slice0, slice1},
+			},
+			isInCase: true,
+		},
+		{
+			name:    "MultiSliceExists",
+			cluster: "tpu7x-ds-defsched-ms-exists",
+			req: corev1.NodeSelectorRequirement{
+				Key:      gkeTPUSliceLabel,
+				Operator: corev1.NodeSelectorOpExists,
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			affinity := &corev1.Affinity{
+				NodeAffinity: &corev1.NodeAffinity{
+					RequiredDuringSchedulingIgnoredDuringExecution: &corev1.NodeSelector{
+						NodeSelectorTerms: []corev1.NodeSelectorTerm{
+							{MatchExpressions: []corev1.NodeSelectorRequirement{tc.req}},
+						},
+					},
+				},
+			}
+			cluster := makeDefaultSchedulerDSRayCluster(tc.cluster, []rayv1.WorkerGroupSpec{
+				makeDefaultSchedulerTPUWorkerGroup(
+					"tpu-wg", 2,
+					map[string]string{gkeSliceTopologyAnnotation: "2x2x2"},
+					map[string]string{
+						gkeTPUAcceleratorLabel: "tpu7x",
+						gkeTPUTopologyLabel:    "2x2x2",
+					},
+					affinity,
+				),
+			})
+			applyAndCleanupRayCluster(t, cluster)
+
+			headPod := waitForAllPodsRunning(t, tc.cluster, 4, 6*time.Minute)
+			pods := waitForPods(t, getLabelSelector(t, tc.cluster), 5)
+
+			sliceByReplica := make(map[string]string)
+			podsByReplica := make(map[string]int)
+			for _, pod := range pods.Items {
+				if pod.Labels[utils.RayNodeTypeLabelKey] != rayNodeTypeWorker {
+					continue
+				}
+				assertSliceAffinityKey(t, &pod)
+				require.NotNil(t, pod.Spec.Affinity.NodeAffinity, "Existing NodeAffinity must be preserved")
+				assertCommonTPUEnvVars(t, pod.Spec.Containers[0].Env)
+				assertTorchTpuEnvsForV7x(t, pod.Spec.Containers[0].Env, "2,2,2,2", 2, 4)
+
+				rep := pod.Labels[utils.RayWorkerReplicaIndexKey]
+				podsByReplica[rep]++
+
+				require.NotEmpty(t, pod.Spec.NodeName, "Pod %s missing NodeName", pod.Name)
+				node, err := clientset.CoreV1().Nodes().Get(t.Context(), pod.Spec.NodeName, metav1.GetOptions{})
+				require.NoError(t, err)
+				sliceVal := node.Labels[gkeTPUSliceLabel]
+				assert.NotEmpty(t, sliceVal, "Node %s missing %s label", node.Name, gkeTPUSliceLabel)
+				if prev, ok := sliceByReplica[rep]; ok {
+					assert.Equal(t, prev, sliceVal, "Replica %s pods must share one slice", rep)
+				} else {
+					sliceByReplica[rep] = sliceVal
+				}
+			}
+
+			assert.Equal(t, 2, podsByReplica["0"])
+			assert.Equal(t, 2, podsByReplica["1"])
+			assert.NotEqual(t, sliceByReplica["0"], sliceByReplica["1"],
+				"Replica 0 and Replica 1 must be scheduled on distinct slices")
+			if tc.isInCase {
+				assert.ElementsMatch(t, []string{slice0, slice1}, []string{sliceByReplica["0"], sliceByReplica["1"]})
+				runDistributedJAXCheckPerSlice(t, headPod, 2, 2)
+			}
+		})
+	}
 }
