@@ -117,7 +117,7 @@ Each test creates its own `RayCluster` or `RayJob` from `e2e/manifests/dynamic-s
 
 Any Kubernetes cluster used to run the Dynamic Slicing E2E suite needs:
 - **Kubernetes `1.32+`** with the `Slice` CRD (`slices.accelerator.gke.io`) and a slice provisioner active.
-- **CPU nodes**: At least 1 CPU node (for example `n2-standard-8` or `e2-standard-8`) to host cluster controllers and Ray head pods.
+- **CPU nodes**: At least 1 CPU node with more than 8 allocatable CPUs (for example `n2-standard-16` or `e2-standard-16`, since `kueue-slice-controller` requests 8 CPUs and 16 GiB memory) to host cluster controllers and Ray head pods.
 - **TPU7x nodes in `PROVISION_ONLY` mode**:
   - 32 `tpu7x-standard-4t` nodes (128 chips total) across two `4x4x4` sub-block node pools (16 nodes / 64 chips each) on the same physical block to run all tests, including `TestDynamicSlicing_SuperSlice_4x4x8`.
   - A single 16-node (`4x4x4` sub-block) pool is sufficient to run all sub-slice, multi-slice, multi-group, multi-container, and `RayJob` tests if you skip `TestDynamicSlicing_SuperSlice_4x4x8`.
@@ -163,7 +163,7 @@ gcloud container clusters create "${CLUSTER_NAME}" \
   --project="${PROJECT_ID}" \
   --location="${ZONE}" \
   --release-channel=rapid \
-  --machine-type=n2-standard-8 \
+  --machine-type=n2-standard-16 \
   --num-nodes=2 \
   --network="${NETWORK_NAME}" \
   --subnetwork="${SUBNET_NAME}" \

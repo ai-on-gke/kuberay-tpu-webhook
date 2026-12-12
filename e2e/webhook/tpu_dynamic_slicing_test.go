@@ -466,6 +466,7 @@ func runDistributedJAXCheck(
 ) {
 	t.Helper()
 	script := fmt.Sprintf(`import os
+import time
 import ray
 from ray.util.placement_group import placement_group
 from ray.util.scheduling_strategies import PlacementGroupSchedulingStrategy
@@ -477,8 +478,20 @@ chips_per_host = %d
 expected_local_devices = %d
 expected_global_devices = %d
 
-tpu_nodes = [n for n in ray.nodes() if n.get("Alive") and n.get("Resources", {}).get("TPU", 0) >= chips_per_host]
-print(f"Discovered {len(tpu_nodes)} alive TPU nodes in Ray GCS: {[n.get('NodeManagerAddress') for n in tpu_nodes]}")
+deadline = time.monotonic() + 120
+tpu_nodes = []
+while True:
+    tpu_nodes = [
+        n for n in ray.nodes()
+        if n.get("Alive") and n.get("Resources", {}).get("TPU", 0) >= chips_per_host
+    ]
+    if len(tpu_nodes) >= num_hosts or time.monotonic() >= deadline:
+        break
+    time.sleep(2)
+print(
+    f"Discovered {len(tpu_nodes)} alive TPU nodes in Ray GCS: "
+    f"{[n.get('NodeManagerAddress') for n in tpu_nodes]}"
+)
 assert len(tpu_nodes) == num_hosts, f"Expected {num_hosts} TPU nodes in Ray, got {len(tpu_nodes)}"
 
 pg = placement_group([{"TPU": chips_per_host} for _ in range(num_hosts)], strategy="STRICT_SPREAD")
@@ -1176,6 +1189,11 @@ func TestDynamicSlicing_RayJob_2x2x2(t *testing.T) {
 		for i := range rayJob.Spec.RayClusterSpec.WorkerGroupSpecs {
 			for j := range rayJob.Spec.RayClusterSpec.WorkerGroupSpecs[i].Template.Spec.Containers {
 				rayJob.Spec.RayClusterSpec.WorkerGroupSpecs[i].Template.Spec.Containers[j].Image = img
+			}
+		}
+		if rayJob.Spec.SubmitterPodTemplate != nil {
+			for i := range rayJob.Spec.SubmitterPodTemplate.Spec.Containers {
+				rayJob.Spec.SubmitterPodTemplate.Spec.Containers[i].Image = img
 			}
 		}
 	}

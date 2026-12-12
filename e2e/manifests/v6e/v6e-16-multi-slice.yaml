@@ -9,6 +9,9 @@ spec:
         containers:
         - name: ray-head
           image: rayproject/ray:nightly-tpu
+          env:
+          - name: RAY_AUTH_MODE
+            value: disabled
           resources:
             requests:
               cpu: "1"
@@ -28,6 +31,8 @@ spec:
           env:
           - name: MEGASCALE_NUM_SLICES
             value: "2"
+          - name: RAY_AUTH_MODE
+            value: disabled
           resources:
             requests:
               google.com/tpu: "4"
