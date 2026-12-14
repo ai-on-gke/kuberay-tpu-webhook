@@ -4359,14 +4359,23 @@ func Test_targetsDynamicSlice(t *testing.T) {
 		expected    bool
 	}{
 		{
-			name: "pinned gke-tpu-slice without subslice annotation returns true",
+			name: "pinned gke-tpu-slice without subslice annotation returns false",
 			spec: corev1.PodSpec{
 				NodeSelector: map[string]string{
 					gkeTPUSliceLabel: "slice-0",
 					tpuTopologyLabel: "2x2x2",
 				},
 			},
-			expected: true,
+			expected: false,
+		},
+		{
+			name: "gke-tpu-slice without subslice annotation or gke-tpu-topology returns false",
+			spec: corev1.PodSpec{
+				NodeSelector: map[string]string{
+					gkeTPUSliceLabel: "slice-0",
+				},
+			},
+			expected: false,
 		},
 		{
 			name:        "pinned gke-tpu-slice with matching subslice annotation returns true",
@@ -4543,7 +4552,9 @@ func Test_DynamicSlicing_DefaultScheduler_MutatePod_And_Validate(t *testing.T) {
 			ObjectMeta: metav1.ObjectMeta{Name: "pinned-two-group", Namespace: "default"},
 			Spec: rayv1.RayClusterSpec{
 				WorkerGroupSpecs: []rayv1.WorkerGroupSpec{
-					makeWorkerGroup("src-slice", 2, nil, map[string]string{
+					makeWorkerGroup("src-slice", 2, map[string]string{
+						tpuSubsliceTopologyAnnotation: "2x2x2",
+					}, map[string]string{
 						gkeTPUAcceleratorLabel: "tpu7x",
 						tpuTopologyLabel:       "2x2x2",
 						gkeTPUSliceLabel:       "slice-0",
@@ -4565,25 +4576,20 @@ func Test_DynamicSlicing_DefaultScheduler_MutatePod_And_Validate(t *testing.T) {
 		assert.True(t, respEmpty.Allowed, "expected RayCluster admission: %+v", respEmpty.Result)
 		assert.Empty(t, respEmpty.Warnings)
 
-		// Active nodes in lister prove mutatePod skips static gce-topology-subblock discovery for dst-slice.
+		// Active nodes in lister prove mutatePod skips static gce-topology-subblock discovery for both groups.
 		nodeServer := NewTPUWebhookServer(setupInformer(), setupNodeInformer(buildTwoActiveSliceNodes()...))
 		respNodes := validateCluster(t, nodeServer, rc)
 		assert.True(t, respNodes.Allowed)
 		assert.Empty(t, respNodes.Warnings)
 
-		for _, grp := range []struct {
-			name, slice string
-			subslice    bool
-		}{
-			{name: "src-slice", slice: "slice-0", subslice: false},
-			{name: "dst-slice", slice: "slice-1", subslice: true},
+		for _, grp := range []struct{ name, slice string }{
+			{name: "src-slice", slice: "slice-0"},
+			{name: "dst-slice", slice: "slice-1"},
 		} {
 			for hostIdx := range 2 {
 				pod := makeIndexedPod("pinned-two-group", grp.name, "2x2x2", "4", 0, hostIdx)
+				pod.Annotations = map[string]string{tpuSubsliceTopologyAnnotation: "2x2x2"}
 				pod.Spec.NodeSelector[gkeTPUSliceLabel] = grp.slice
-				if grp.subslice {
-					pod.Annotations = map[string]string{tpuSubsliceTopologyAnnotation: "2x2x2"}
-				}
 				patched, err := mutateWorker(t, nodeServer, pod)
 				require.NoError(t, err)
 				assertAffinityTopologyKey(t, patched.Spec.Affinity, gkeTPUSliceLabel)
@@ -4669,9 +4675,10 @@ func Test_DynamicSlicing_DefaultScheduler_MutatePod_And_Validate(t *testing.T) {
 			}
 		}
 
-		// All ORed terms require gke-tpu-slice -> uses gke-tpu-slice.
+		// All ORed terms require gke-tpu-slice with matching slice-topology -> uses gke-tpu-slice.
 		server := NewTPUWebhookServer(setupInformer(), setupNodeInformer())
 		podAll := makeIndexedPod("ored-all", "wg", "2x2x2", "4", 0, 0)
+		podAll.Annotations = map[string]string{tpuSubsliceTopologyAnnotation: "2x2x2"}
 		podAll.Spec.Affinity = reqAffinity(
 			corev1.NodeSelectorTerm{MatchExpressions: []corev1.NodeSelectorRequirement{
 				{Key: gkeTPUSliceLabel, Operator: corev1.NodeSelectorOpIn, Values: []string{"slice-0"}},
@@ -4720,15 +4727,20 @@ func Test_DynamicSlicing_DefaultScheduler_MutatePod_And_Validate(t *testing.T) {
 
 	t.Run("explicit user PodAffinity GKE topologyKey takes precedence over gke-tpu-slice", func(t *testing.T) {
 		server := NewTPUWebhookServer(setupInformer(), setupNodeInformer(buildTwoActiveSliceNodes()...))
-		for _, userKey := range []string{"cloud.google.com/custom-slice-domain", gkeNodePoolLabel} {
-			t.Run(userKey, func(t *testing.T) {
+		const customKey = "cloud.google.com/custom-slice-domain"
+		for _, tc := range []struct{ name, userKey, wantKey string }{
+			{name: "custom_gke_key", userKey: customKey, wantKey: customKey},
+			{name: "explicit_nodepool", userKey: gkeNodePoolLabel, wantKey: gkeNodePoolLabel},
+			{name: "non_gke_key_ignored", userKey: "kubernetes.io/hostname", wantKey: gkeTPUSliceLabel},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
 				pod := makeIndexedPod("custom-key", "wg", "2x2x2", "4", 0, 0)
 				pod.Annotations = map[string]string{tpuSubsliceTopologyAnnotation: "2x2x2"}
 				pod.Spec.NodeSelector[gkeTPUSliceLabel] = "slice-0"
 				pod.Spec.Affinity = &corev1.Affinity{
 					PodAffinity: &corev1.PodAffinity{
 						RequiredDuringSchedulingIgnoredDuringExecution: []corev1.PodAffinityTerm{
-							{TopologyKey: userKey},
+							{TopologyKey: tc.userKey},
 						},
 					},
 				}
@@ -4738,12 +4750,12 @@ func Test_DynamicSlicing_DefaultScheduler_MutatePod_And_Validate(t *testing.T) {
 				require.NotNil(t, patched.Spec.Affinity)
 				require.Len(t, patched.Spec.Affinity.PodAffinity.RequiredDuringSchedulingIgnoredDuringExecution, 2)
 				assert.Equal(
-					t, userKey,
+					t, tc.wantKey,
 					patched.Spec.Affinity.PodAffinity.RequiredDuringSchedulingIgnoredDuringExecution[1].TopologyKey,
 				)
 				require.Len(t, patched.Spec.Affinity.PodAntiAffinity.RequiredDuringSchedulingIgnoredDuringExecution, 2)
 				assert.Equal(
-					t, userKey,
+					t, tc.wantKey,
 					patched.Spec.Affinity.PodAntiAffinity.RequiredDuringSchedulingIgnoredDuringExecution[0].TopologyKey,
 				)
 			})
@@ -4753,34 +4765,47 @@ func Test_DynamicSlicing_DefaultScheduler_MutatePod_And_Validate(t *testing.T) {
 	t.Run("single-host and multi-host regression guards preserve validation and controller skips", func(t *testing.T) {
 		server := NewTPUWebhookServer(setupInformer(), setupNodeInformer())
 
-		// Single-host Dynamic Slicing pod skips affinity and hostname injection.
-		rcSingle := &rayv1.RayCluster{
-			ObjectMeta: metav1.ObjectMeta{Name: "single-host-ds", Namespace: "default"},
-			Spec: rayv1.RayClusterSpec{
-				WorkerGroupSpecs: []rayv1.WorkerGroupSpec{
-					makeWorkerGroup("wg", 1, map[string]string{
-						tpuSubsliceTopologyAnnotation: "2x2x1",
-					}, map[string]string{
-						gkeTPUAcceleratorLabel: "tpu7x",
-						tpuTopologyLabel:       "2x2x1",
-						gkeTPUSliceLabel:       "slice-single",
-					}, nil),
-				},
+		// Single-host Dynamic Slicing pod skips affinity and hostname injection with or without slice-topology.
+		for _, tc := range []struct {
+			name        string
+			annotations map[string]string
+		}{
+			{
+				name:        "with_slice_topology",
+				annotations: map[string]string{tpuSubsliceTopologyAnnotation: "2x2x1"},
 			},
-		}
-		respSingle := validateCluster(t, server, rcSingle)
-		assert.True(t, respSingle.Allowed)
-		assert.Empty(t, respSingle.Warnings)
+			{
+				name: "without_slice_topology",
+			},
+		} {
+			t.Run("single_host_"+tc.name, func(t *testing.T) {
+				rcSingle := &rayv1.RayCluster{
+					ObjectMeta: metav1.ObjectMeta{Name: "single-host-ds", Namespace: "default"},
+					Spec: rayv1.RayClusterSpec{
+						WorkerGroupSpecs: []rayv1.WorkerGroupSpec{
+							makeWorkerGroup("wg", 1, tc.annotations, map[string]string{
+								gkeTPUAcceleratorLabel: "tpu7x",
+								tpuTopologyLabel:       "2x2x1",
+								gkeTPUSliceLabel:       "slice-single",
+							}, nil),
+						},
+					},
+				}
+				respSingle := validateCluster(t, server, rcSingle)
+				assert.True(t, respSingle.Allowed, "expected single-host admission: %+v", respSingle.Result)
+				assert.Empty(t, respSingle.Warnings)
 
-		podSingle := getTestTPUWorker("single-host-ds", "wg", "default", "tpu7x", "2x2x1", "4")
-		podSingle.Annotations = map[string]string{tpuSubsliceTopologyAnnotation: "2x2x1"}
-		podSingle.Spec.NodeSelector[gkeTPUSliceLabel] = "slice-single"
-		podSingle.Labels[utils.RayWorkerReplicaIndexKey] = "0"
-		patchedSingle, err := mutateWorker(t, server, podSingle)
-		require.NoError(t, err)
-		assert.Nil(t, patchedSingle.Spec.Affinity)
-		assert.Empty(t, patchedSingle.Spec.Hostname)
-		assert.Empty(t, patchedSingle.Spec.Subdomain)
+				podSingle := getTestTPUWorker("single-host-ds", "wg", "default", "tpu7x", "2x2x1", "4")
+				podSingle.Annotations = tc.annotations
+				podSingle.Spec.NodeSelector[gkeTPUSliceLabel] = "slice-single"
+				podSingle.Labels[utils.RayWorkerReplicaIndexKey] = "0"
+				patchedSingle, err := mutateWorker(t, server, podSingle)
+				require.NoError(t, err)
+				assert.Nil(t, patchedSingle.Spec.Affinity)
+				assert.Empty(t, patchedSingle.Spec.Hostname)
+				assert.Empty(t, patchedSingle.Spec.Subdomain)
+			})
+		}
 
 		// validateRayCluster still enforces checkWorkersMatchTopology when gke-tpu-slice is set.
 		rcMismatch := &rayv1.RayCluster{
@@ -4803,52 +4828,247 @@ func Test_DynamicSlicing_DefaultScheduler_MutatePod_And_Validate(t *testing.T) {
 			t, respMismatch.Result.Message, "Number of workers in worker group not equal to specified topology",
 		)
 
-		// Kueue TAS, scheduling gate, slice-scheduler, and skip annotation take precedence over gke-tpu-slice.
+		// Kueue TAS, scheduling gate, slice-scheduler, and skip annotation bypass slice-topology checks and affinity.
 		for _, tc := range []struct {
-			name   string
-			mutate func(*corev1.Pod)
+			name        string
+			groupAnn    map[string]string
+			scheduler   string
+			skipCluster bool
+			mutatePod   func(*corev1.Pod)
 		}{
 			{
-				name: "Kueue TAS annotation",
-				mutate: func(p *corev1.Pod) {
+				name:     "group_kueue_tas",
+				groupAnn: map[string]string{kueuev1beta2.PodSetRequiredTopologyAnnotation: gceTopologyBlockLabel},
+				mutatePod: func(p *corev1.Pod) {
 					p.Annotations = map[string]string{
 						kueuev1beta2.PodSetRequiredTopologyAnnotation: gceTopologyBlockLabel,
-						tpuSubsliceTopologyAnnotation:                 "2x2x2",
 					}
 				},
 			},
 			{
-				name: "Kueue scheduling gate",
-				mutate: func(p *corev1.Pod) {
+				name:        "pod_kueue_scheduling_gate",
+				skipCluster: true,
+				mutatePod: func(p *corev1.Pod) {
 					p.Spec.SchedulingGates = []corev1.PodSchedulingGate{
 						{Name: kueuev1beta2.TopologySchedulingGate},
 					}
 				},
 			},
 			{
-				name:   "slice-scheduler",
-				mutate: func(p *corev1.Pod) { p.Spec.SchedulerName = sliceSchedulerName },
+				name:      "slice_scheduler",
+				scheduler: sliceSchedulerName,
+				mutatePod: func(p *corev1.Pod) { p.Spec.SchedulerName = sliceSchedulerName },
 			},
 			{
-				name: "skip-tpu-webhook-check",
-				mutate: func(p *corev1.Pod) {
+				name:     "group_skip_check",
+				groupAnn: map[string]string{skipTPUWebhookCheckAnnotation: "true"},
+				mutatePod: func(p *corev1.Pod) {
 					p.Annotations = map[string]string{skipTPUWebhookCheckAnnotation: "true"}
 				},
 			},
 		} {
-			pod := makeIndexedPod("unchanged-ds", "wg", "2x2x2", "4", 0, 0)
-			pod.Spec.NodeSelector[gkeTPUSliceLabel] = "slice-0"
-			tc.mutate(pod)
-			patched, err := mutateWorker(t, server, pod)
-			require.NoError(t, err, tc.name)
-			assert.Nil(t, patched.Spec.Affinity, tc.name)
+			t.Run("bypass_"+tc.name, func(t *testing.T) {
+				if !tc.skipCluster {
+					wg := makeWorkerGroup("wg", 2, tc.groupAnn, map[string]string{
+						gkeTPUAcceleratorLabel: "tpu7x",
+						tpuTopologyLabel:       "2x2x2",
+						gkeTPUSliceLabel:       "slice-0",
+					}, nil)
+					wg.Template.Spec.SchedulerName = tc.scheduler
+					rc := &rayv1.RayCluster{
+						ObjectMeta: metav1.ObjectMeta{Name: "unchanged-ds", Namespace: "default"},
+						Spec:       rayv1.RayClusterSpec{WorkerGroupSpecs: []rayv1.WorkerGroupSpec{wg}},
+					}
+					resp := validateCluster(t, server, rc)
+					assert.True(t, resp.Allowed, "expected bypass admission for %s: %+v", tc.name, resp.Result)
+					assert.Empty(t, resp.Warnings)
+				}
+
+				pod := makeIndexedPod("unchanged-ds", "wg", "2x2x2", "4", 0, 0)
+				pod.Spec.NodeSelector[gkeTPUSliceLabel] = "slice-0"
+				tc.mutatePod(pod)
+				patched, err := mutateWorker(t, server, pod)
+				require.NoError(t, err, tc.name)
+				assert.Nil(t, patched.Spec.Affinity, tc.name)
+			})
 		}
 
 		// Static multi-host TPU pod (no gke-tpu-slice) keeps gke-nodepool topologyKey.
+		rcStatic := &rayv1.RayCluster{
+			ObjectMeta: metav1.ObjectMeta{Name: "static-tpu", Namespace: "default"},
+			Spec: rayv1.RayClusterSpec{
+				WorkerGroupSpecs: []rayv1.WorkerGroupSpec{
+					makeWorkerGroup("wg", 2, nil, map[string]string{
+						gkeTPUAcceleratorLabel: "tpu7x",
+						tpuTopologyLabel:       "2x2x2",
+					}, nil),
+				},
+			},
+		}
+		respStatic := validateCluster(t, server, rcStatic)
+		assert.True(t, respStatic.Allowed, "expected static multi-host admission: %+v", respStatic.Result)
+		assert.Empty(t, respStatic.Warnings)
+
 		podStatic := makeIndexedPod("static-tpu", "wg", "2x2x2", "4", 0, 0)
 		patchedStatic, err := mutateWorker(t, server, podStatic)
 		require.NoError(t, err)
 		assertAffinityTopologyKey(t, patchedStatic.Spec.Affinity, gkeNodePoolLabel)
+	})
+
+	t.Run("validateRayCluster rejects multi-host gke-tpu-slice without slice-topology annotation", func(t *testing.T) {
+		server := NewTPUWebhookServer(setupInformer(), setupNodeInformer())
+		sliceAffinity := func(req corev1.NodeSelectorRequirement) *corev1.Affinity {
+			return &corev1.Affinity{
+				NodeAffinity: &corev1.NodeAffinity{
+					RequiredDuringSchedulingIgnoredDuringExecution: &corev1.NodeSelector{
+						NodeSelectorTerms: []corev1.NodeSelectorTerm{{
+							MatchExpressions: []corev1.NodeSelectorRequirement{req},
+						}},
+					},
+				},
+			}
+		}
+
+		for _, tc := range []struct {
+			name       string
+			clusterAnn map[string]string
+			groups     []rayv1.WorkerGroupSpec
+		}{
+			{
+				// KubeRay copies only Pod template annotations to Pods, so injectAffinity never sees this.
+				name:       "cluster_level_skip_check",
+				clusterAnn: map[string]string{skipTPUWebhookCheckAnnotation: "true"},
+				groups: []rayv1.WorkerGroupSpec{
+					makeWorkerGroup("wg", 2, nil, map[string]string{
+						gkeTPUAcceleratorLabel: "tpu7x",
+						tpuTopologyLabel:       "2x2x2",
+						gkeTPUSliceLabel:       "slice-0",
+					}, nil),
+				},
+			},
+			{
+				name: "pinned_node_selector",
+				groups: []rayv1.WorkerGroupSpec{
+					makeWorkerGroup("wg", 2, nil, map[string]string{
+						gkeTPUAcceleratorLabel: "tpu7x",
+						tpuTopologyLabel:       "2x2x2",
+						gkeTPUSliceLabel:       "slice-0",
+					}, nil),
+				},
+			},
+			{
+				name: "node_affinity_in",
+				groups: []rayv1.WorkerGroupSpec{
+					makeWorkerGroup("wg", 2, nil, map[string]string{
+						gkeTPUAcceleratorLabel: "tpu7x",
+						tpuTopologyLabel:       "2x2x2",
+					}, sliceAffinity(corev1.NodeSelectorRequirement{
+						Key:      gkeTPUSliceLabel,
+						Operator: corev1.NodeSelectorOpIn,
+						Values:   []string{"slice-0", "slice-1"},
+					})),
+				},
+			},
+			{
+				name: "node_affinity_exists",
+				groups: []rayv1.WorkerGroupSpec{
+					makeWorkerGroup("wg", 2, nil, map[string]string{
+						gkeTPUAcceleratorLabel: "tpu7x",
+						tpuTopologyLabel:       "2x2x2",
+					}, sliceAffinity(corev1.NodeSelectorRequirement{
+						Key:      gkeTPUSliceLabel,
+						Operator: corev1.NodeSelectorOpExists,
+					})),
+				},
+			},
+			{
+				name: "bypassed_group_does_not_skip_subsequent_unannotated_group",
+				groups: []rayv1.WorkerGroupSpec{
+					makeWorkerGroup("kueue-wg", 2, map[string]string{
+						kueuev1beta2.PodSetRequiredTopologyAnnotation: gceTopologyBlockLabel,
+					}, map[string]string{
+						gkeTPUAcceleratorLabel: "tpu7x",
+						tpuTopologyLabel:       "2x2x2",
+						gkeTPUSliceLabel:       "slice-0",
+					}, nil),
+					makeWorkerGroup("defsched-wg", 2, nil, map[string]string{
+						gkeTPUAcceleratorLabel: "tpu7x",
+						tpuTopologyLabel:       "2x2x2",
+						gkeTPUSliceLabel:       "slice-1",
+					}, nil),
+				},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				rc := &rayv1.RayCluster{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:        "missing-slice-topo",
+						Namespace:   "default",
+						Annotations: tc.clusterAnn,
+					},
+					Spec: rayv1.RayClusterSpec{WorkerGroupSpecs: tc.groups},
+				}
+				resp := validateCluster(t, server, rc)
+				assert.False(t, resp.Allowed)
+				assert.Contains(t, resp.Result.Message, gkeTPUSliceLabel)
+				assert.Contains(t, resp.Result.Message, tpuSubsliceTopologyAnnotation)
+				assert.Contains(t, resp.Result.Message, tpuTopologyLabel)
+			})
+		}
+	})
+
+	t.Run("mutatePod rejects multi-host gke-tpu-slice without slice-topology annotation", func(t *testing.T) {
+		server := NewTPUWebhookServer(setupInformer(), setupNodeInformer())
+		sliceAffinity := func(req corev1.NodeSelectorRequirement) *corev1.Affinity {
+			return &corev1.Affinity{
+				NodeAffinity: &corev1.NodeAffinity{
+					RequiredDuringSchedulingIgnoredDuringExecution: &corev1.NodeSelector{
+						NodeSelectorTerms: []corev1.NodeSelectorTerm{{
+							MatchExpressions: []corev1.NodeSelectorRequirement{req},
+						}},
+					},
+				},
+			}
+		}
+
+		for _, tc := range []struct {
+			name     string
+			slice    string
+			affinity *corev1.Affinity
+		}{
+			{
+				name:  "pinned_node_selector",
+				slice: "slice-0",
+			},
+			{
+				name: "node_affinity_in",
+				affinity: sliceAffinity(corev1.NodeSelectorRequirement{
+					Key:      gkeTPUSliceLabel,
+					Operator: corev1.NodeSelectorOpIn,
+					Values:   []string{"slice-0", "slice-1"},
+				}),
+			},
+			{
+				name: "node_affinity_exists",
+				affinity: sliceAffinity(corev1.NodeSelectorRequirement{
+					Key:      gkeTPUSliceLabel,
+					Operator: corev1.NodeSelectorOpExists,
+				}),
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				pod := makeIndexedPod("missing-slice-topo", "wg", "2x2x2", "4", 0, 0)
+				if tc.slice != "" {
+					pod.Spec.NodeSelector[gkeTPUSliceLabel] = tc.slice
+				}
+				pod.Spec.Affinity = tc.affinity
+				_, err := mutateWorker(t, server, pod)
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), gkeTPUSliceLabel)
+				assert.Contains(t, err.Error(), tpuSubsliceTopologyAnnotation)
+				assert.Contains(t, err.Error(), tpuTopologyLabel)
+			})
+		}
 	})
 
 	t.Run("validateRayCluster rejects multi-host missing gke-tpu-topology with subslice annotation", func(t *testing.T) {

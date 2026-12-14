@@ -93,11 +93,14 @@ The webhook evaluates each `workerGroupSpec` against the following rules:
 
 When running a RayCluster on pre-created GKE Dynamic Slicing Slice custom resources with the default Kubernetes scheduler instead of Kueue Topology-Aware Scheduling or slice-scheduler, require `cloud.google.com/gke-tpu-slice` on the worker Pod template. Set it to a non-empty value in `nodeSelector`, or require it in every `nodeSelectorTerms` entry of required `nodeAffinity` using `In` with non-empty values or `Exists`.
 
-When that label is required and `cloud.google.com/gke-tpu-topology` matches the `cloud.google.com/gke-tpu-slice-topology` annotation, or the annotation is omitted, the webhook scopes injected pod affinity and anti-affinity to `cloud.google.com/gke-tpu-slice` instead of `cloud.google.com/gke-nodepool`. It also skips static subslice node discovery and validation. Any explicit `cloud.google.com/*` topology key set in required `podAffinity` takes precedence.
+Multi-host worker groups targeting `cloud.google.com/gke-tpu-slice` must set the `cloud.google.com/gke-tpu-slice-topology` annotation equal to `cloud.google.com/gke-tpu-topology` in `nodeSelector` so GKE injects `TPU_TOPOLOGY`, `TPU_HOST_BOUNDS`, and `TPU_ACCELERATOR_TYPE` onto worker pods.
 
-Set `cloud.google.com/gke-tpu-topology` in `nodeSelector` to the active Slice topology:
-* For multi-host worker groups, omitting `cloud.google.com/gke-tpu-topology` when `cloud.google.com/gke-tpu-slice-topology` is set is rejected by validation so pods cannot land on a slice of a different shape.
-* Setting `cloud.google.com/gke-tpu-slice-topology` to a smaller shape than `cloud.google.com/gke-tpu-topology`, such as carving a 4x4x4 subslice out of a named 4x4x8 slice, keeps static subslice discovery.
+When both match, the webhook scopes injected pod affinity and anti-affinity to `cloud.google.com/gke-tpu-slice` instead of `cloud.google.com/gke-nodepool`, and skips static subslice node discovery and validation. Any explicit `cloud.google.com/*` topology key set in required `podAffinity` takes precedence.
+
+Validation behavior for multi-host worker groups targeting `cloud.google.com/gke-tpu-slice`:
+* Omitting `cloud.google.com/gke-tpu-slice-topology` is rejected unless the worker Pod template is managed by Kueue Topology-Aware Scheduling or `slice-scheduler`, or sets the `cloud.google.com/skip-tpu-webhook-check: "true"` annotation. KubeRay does not copy RayCluster annotations to Pods, so setting `skip-tpu-webhook-check` on the RayCluster does not exempt this check.
+* Omitting `cloud.google.com/gke-tpu-topology` in `nodeSelector` when `cloud.google.com/gke-tpu-slice-topology` is set is rejected so pods cannot land on a slice of a different shape.
+* If `cloud.google.com/gke-tpu-slice-topology` is smaller than `cloud.google.com/gke-tpu-topology`, the webhook treats the worker group as a static subslice and applies the subslice validation described above.
 
 ### Pinned Slice Example
 
@@ -178,7 +181,7 @@ workerGroupSpecs:
                 google.com/tpu: "4"
 ```
 
-To allow placement on any active slice matching the requested `cloud.google.com/gke-tpu-topology`, replace `operator: In` and `values` with `operator: Exists`.
+To allow placement on any active slice matching the requested `cloud.google.com/gke-tpu-topology`, replace `operator: In` and `values` with `operator: Exists`. `Exists` also matches idle slices created for other workloads, so prefer `In` with explicit slice names on shared clusters.
 
 ## Install the KubeRay TPU Webhook from Source
 

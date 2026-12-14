@@ -1428,12 +1428,7 @@ func createStandaloneSlice(t *testing.T, sliceName, partitionID string) {
 	require.NoError(t, err, "Timed out waiting for Slice %s to become ACTIVE with labeled nodes", sliceName)
 }
 
-func rayTPU7xImage() string {
-	if override := os.Getenv("RAY_TPU7X_IMAGE"); override != "" {
-		return override
-	}
-	return "rayproject/ray:nightly-py312-tpu"
-}
+const defaultRayTPU7xImage = "rayproject/ray:nightly-py312-tpu"
 
 func makeDefaultSchedulerDSRayCluster(
 	name string, workerGroups []rayv1.WorkerGroupSpec,
@@ -1441,7 +1436,7 @@ func makeDefaultSchedulerDSRayCluster(
 	// Ray nightly images enable token auth by default; disable it so in-pod scripts reach GCS.
 	authEnv := []corev1.EnvVar{{Name: "RAY_AUTH_MODE", Value: "disabled"}}
 
-	return &rayv1.RayCluster{
+	cluster := &rayv1.RayCluster{
 		TypeMeta: metav1.TypeMeta{
 			APIVersion: "ray.io/v1",
 			Kind:       "RayCluster",
@@ -1458,7 +1453,7 @@ func makeDefaultSchedulerDSRayCluster(
 						Containers: []corev1.Container{
 							{
 								Name:  "ray-head",
-								Image: rayTPU7xImage(),
+								Image: defaultRayTPU7xImage,
 								Env:   authEnv,
 								Resources: corev1.ResourceRequirements{
 									Requests: corev1.ResourceList{
@@ -1478,6 +1473,8 @@ func makeDefaultSchedulerDSRayCluster(
 			WorkerGroupSpecs: workerGroups,
 		},
 	}
+	applyRayImageOverride(cluster)
+	return cluster
 }
 
 func makeDefaultSchedulerTPUWorkerGroup(
@@ -1512,7 +1509,7 @@ func makeDefaultSchedulerTPUWorkerGroup(
 				Containers: []corev1.Container{
 					{
 						Name:            "ray-worker",
-						Image:           rayTPU7xImage(),
+						Image:           defaultRayTPU7xImage,
 						Env:             []corev1.EnvVar{{Name: "RAY_AUTH_MODE", Value: "disabled"}},
 						SecurityContext: &corev1.SecurityContext{Privileged: &privileged},
 						Resources: corev1.ResourceRequirements{
@@ -1631,14 +1628,6 @@ func TestDynamicSlicing_DefaultScheduler(t *testing.T) {
 	slice0 := fmt.Sprintf("ds-defsched-%s-0", slicePrefix)
 	slice1 := fmt.Sprintf("ds-defsched-%s-1", slicePrefix)
 
-	// Clean up leftover Slice CRs from any aborted prior run before searching for free partitions.
-	require.NoError(t, deleteSliceAndWait(t.Context(), slice0))
-	require.NoError(t, deleteSliceAndWait(t.Context(), slice1))
-
-	partIDs := findFreeHealthy2x2x2Partitions(t, 2)
-	createStandaloneSlice(t, slice0, partIDs[0])
-	createStandaloneSlice(t, slice1, partIDs[1])
-
 	t.Run("ValidationRejectsMissingTopologyAndHostMismatch", func(t *testing.T) {
 		missingTopo := makeDefaultSchedulerDSRayCluster("tpu7x-ds-defsched-no-topo", []rayv1.WorkerGroupSpec{
 			makeDefaultSchedulerTPUWorkerGroup(
@@ -1654,6 +1643,23 @@ func TestDynamicSlicing_DefaultScheduler(t *testing.T) {
 		assertRayClusterRejected(
 			t, missingTopo,
 			`must specify parent topology "cloud.google.com/gke-tpu-topology" in nodeSelector`,
+		)
+
+		missingSliceTopo := makeDefaultSchedulerDSRayCluster("tpu7x-ds-defsched-no-slice-topo", []rayv1.WorkerGroupSpec{
+			makeDefaultSchedulerTPUWorkerGroup(
+				"wg", 1,
+				nil,
+				map[string]string{
+					gkeTPUAcceleratorLabel: "tpu7x",
+					gkeTPUTopologyLabel:    "2x2x2",
+					gkeTPUSliceLabel:       slice0,
+				},
+				nil,
+			),
+		})
+		assertRayClusterRejected(
+			t, missingSliceTopo,
+			`must set annotation "cloud.google.com/gke-tpu-slice-topology" matching "cloud.google.com/gke-tpu-topology"`,
 		)
 
 		mismatch := makeDefaultSchedulerDSRayCluster("tpu7x-ds-defsched-bad-hosts", []rayv1.WorkerGroupSpec{
@@ -1672,12 +1678,20 @@ func TestDynamicSlicing_DefaultScheduler(t *testing.T) {
 		assertRayClusterRejected(t, mismatch, errTopologyMismatch)
 	})
 
+	// Clean up leftover Slice CRs from any aborted prior run before searching for free partitions.
+	require.NoError(t, deleteSliceAndWait(t.Context(), slice0))
+	require.NoError(t, deleteSliceAndWait(t.Context(), slice1))
+
+	partIDs := findFreeHealthy2x2x2Partitions(t, 2)
+	createStandaloneSlice(t, slice0, partIDs[0])
+	createStandaloneSlice(t, slice1, partIDs[1])
+
 	t.Run("PinnedTwoGroup", func(t *testing.T) {
 		clusterName := "tpu7x-ds-defsched-pinned"
 		cluster := makeDefaultSchedulerDSRayCluster(clusterName, []rayv1.WorkerGroupSpec{
 			makeDefaultSchedulerTPUWorkerGroup(
 				"slice-a", 1,
-				nil,
+				map[string]string{gkeSliceTopologyAnnotation: "2x2x2"},
 				map[string]string{
 					gkeTPUAcceleratorLabel: "tpu7x",
 					gkeTPUTopologyLabel:    "2x2x2",
