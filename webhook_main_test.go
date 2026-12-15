@@ -4226,6 +4226,28 @@ func Test_requiresNodeLabel(t *testing.T) {
 			expected: false,
 		},
 		{
+			name: "In with empty string value returns false",
+			spec: corev1.PodSpec{
+				Affinity: reqNodeAffinity(exprTerm(corev1.NodeSelectorRequirement{
+					Key:      gkeTPUSliceLabel,
+					Operator: corev1.NodeSelectorOpIn,
+					Values:   []string{""},
+				})),
+			},
+			expected: false,
+		},
+		{
+			name: "In with mixed empty and non-empty values returns false",
+			spec: corev1.PodSpec{
+				Affinity: reqNodeAffinity(exprTerm(corev1.NodeSelectorRequirement{
+					Key:      gkeTPUSliceLabel,
+					Operator: corev1.NodeSelectorOpIn,
+					Values:   []string{"slice-0", ""},
+				})),
+			},
+			expected: false,
+		},
+		{
 			name: "single term with Exists returns true",
 			spec: corev1.PodSpec{
 				Affinity: reqNodeAffinity(exprTerm(corev1.NodeSelectorRequirement{

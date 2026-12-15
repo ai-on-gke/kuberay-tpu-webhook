@@ -183,6 +183,8 @@ workerGroupSpecs:
 
 To allow placement on any active slice matching the requested `cloud.google.com/gke-tpu-topology`, replace `operator: In` and `values` with `operator: Exists`. `Exists` also matches idle slices created for other workloads, so prefer `In` with explicit slice names on shared clusters.
 
+`default-scheduler` schedules pods one at a time rather than gang-scheduling a full replica. With `In` or `Exists`, if a candidate slice has a busy or unschedulable host, host 0 can bind to that slice while injected pod affinity pins the remaining hosts to the same slice, leaving the replica stalled `Pending`. Use Kueue Topology-Aware Scheduling or `slice-scheduler` when you need gang scheduling or automatic `Slice` provisioning.
+
 ## Install the KubeRay TPU Webhook from Source
 
 To install the KubeRay TPU webhook from source:

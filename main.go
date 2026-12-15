@@ -147,7 +147,7 @@ func getPodTopology(annotations, nodeSelector map[string]string) string {
 }
 
 // requiresNodeLabel returns true if every node podSpec can schedule to must carry key, either
-// via a non-empty nodeSelector entry or via In (with len(Values) > 0) or Exists in every required
+// via a non-empty nodeSelector entry or via In (with non-empty Values) or Exists in every required
 // nodeAffinity term (terms are ORed). Explicit In/non-empty checks also guard validateRayCluster,
 // which runs on the RayCluster CRD before Pod API validation.
 func requiresNodeLabel(podSpec *corev1.PodSpec, key string) bool {
@@ -162,7 +162,7 @@ func requiresNodeLabel(podSpec *corev1.PodSpec, key string) bool {
 	for _, term := range terms {
 		if !slices.ContainsFunc(term.MatchExpressions, func(e corev1.NodeSelectorRequirement) bool {
 			return e.Key == key &&
-				((e.Operator == corev1.NodeSelectorOpIn && len(e.Values) > 0) ||
+				((e.Operator == corev1.NodeSelectorOpIn && len(e.Values) > 0 && !slices.Contains(e.Values, "")) ||
 					e.Operator == corev1.NodeSelectorOpExists)
 		}) {
 			return false
