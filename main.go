@@ -814,6 +814,17 @@ func (t *TPUWebhookServer) validateRayCluster(admissionReview *admissionv1.Admis
 			continue
 		}
 
+		admitErr, err := t.checkPinnedSliceTopology(podSpec.NodeSelector)
+		if err != nil {
+			return nil, err
+		}
+		if admitErr != nil {
+			admit = false
+			status = "Failure"
+			message = admitErr.Error()
+			break
+		}
+
 		// If sub-slicing is requested and not targeting a whole Dynamic Slicing slice, ensure we
 		// can find a satisfying static topology key.
 		desiredSubslice, subsliceRequested := annotations[tpuSubsliceTopologyAnnotation]
@@ -891,6 +902,27 @@ func (t *TPUWebhookServer) checkSubsliceAffinity(workerGroupSpec ray.WorkerGroup
 	klog.V(0).Infof("subslice (type=%q, parent=%q, slice=%q) -> %q", tpuType, parentTopology, desiredSubslice, topologyKey)
 
 	return "", nil, nil
+}
+
+// checkPinnedSliceTopology returns an admission error when nodeSelector pins a Slice whose
+// labeled nodes all carry a different gke-tpu-topology, because default-scheduler can never
+// place such a worker group. slice-controller sets both labels in one node patch after the
+// Slice becomes ACTIVE, so a Slice without labeled nodes is still forming and is not checked.
+func (t *TPUWebhookServer) checkPinnedSliceTopology(nodeSelector map[string]string) (admitErr, err error) {
+	sliceName, topology := nodeSelector[gkeTPUSliceLabel], nodeSelector[tpuTopologyLabel]
+	if sliceName == "" || topology == "" {
+		return nil, nil
+	}
+	nodes, err := t.nodeLister.List(labels.SelectorFromSet(labels.Set{gkeTPUSliceLabel: sliceName}))
+	if err != nil {
+		return nil, err
+	}
+	matches := func(n *corev1.Node) bool { return n.Labels[tpuTopologyLabel] == topology }
+	if len(nodes) == 0 || slices.ContainsFunc(nodes, matches) {
+		return nil, nil
+	}
+	return fmt.Errorf("nodes of slice %q carry %s %q, not the requested %q",
+		sliceName, tpuTopologyLabel, nodes[0].Labels[tpuTopologyLabel], topology), nil
 }
 
 // sliceIsSubset returns true if the parent slice is dimensionally at least as

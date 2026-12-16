@@ -5217,4 +5217,87 @@ func Test_DynamicSlicing_DefaultScheduler_MutatePod_And_Validate(t *testing.T) {
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "schedule pod for subslice on 32 possible nodes not possible")
 	})
+
+	t.Run("validateRayCluster rejects pinned slice whose labeled nodes carry another topology", func(t *testing.T) {
+		sliceNode := func(name, slice, topology string) *corev1.Node {
+			return &corev1.Node{ObjectMeta: metav1.ObjectMeta{
+				Name: name,
+				Labels: map[string]string{
+					gkeTPUAcceleratorLabel: "tpu7x",
+					tpuTopologyLabel:       topology,
+					gkeTPUSliceLabel:       slice,
+				},
+			}}
+		}
+		pinned := map[string]string{
+			gkeTPUAcceleratorLabel: "tpu7x",
+			tpuTopologyLabel:       "2x2x4",
+			gkeTPUSliceLabel:       "slice-0",
+		}
+		sliceIn := &corev1.Affinity{NodeAffinity: &corev1.NodeAffinity{
+			RequiredDuringSchedulingIgnoredDuringExecution: &corev1.NodeSelector{
+				NodeSelectorTerms: []corev1.NodeSelectorTerm{{
+					MatchExpressions: []corev1.NodeSelectorRequirement{
+						{Key: gkeTPUSliceLabel, Operator: corev1.NodeSelectorOpIn, Values: []string{"slice-0"}},
+					},
+				}},
+			},
+		}}
+		for _, tc := range []struct {
+			name         string
+			nodes        []*corev1.Node
+			nodeSelector map[string]string
+			affinity     *corev1.Affinity
+			wantMessage  string
+		}{
+			{
+				name:         "labeled_nodes_all_mismatch",
+				nodes:        []*corev1.Node{sliceNode("n0", "slice-0", "2x2x2"), sliceNode("n1", "slice-0", "2x2x2")},
+				nodeSelector: pinned,
+				wantMessage: `nodes of slice "slice-0" carry cloud.google.com/gke-tpu-topology "2x2x2", ` +
+					`not the requested "2x2x4"`,
+			},
+			{
+				name:         "labeled_nodes_match",
+				nodes:        []*corev1.Node{sliceNode("n0", "slice-0", "2x2x4")},
+				nodeSelector: pinned,
+			},
+			{
+				name:         "stale_and_current_labels",
+				nodes:        []*corev1.Node{sliceNode("n0", "slice-0", "2x2x2"), sliceNode("n1", "slice-0", "2x2x4")},
+				nodeSelector: pinned,
+			},
+			{
+				name:         "slice_not_labeled_yet",
+				nodes:        []*corev1.Node{sliceNode("n0", "slice-1", "2x2x2")},
+				nodeSelector: pinned,
+			},
+			{
+				name:  "node_affinity_in_not_checked",
+				nodes: []*corev1.Node{sliceNode("n0", "slice-0", "2x2x2")},
+				nodeSelector: map[string]string{
+					gkeTPUAcceleratorLabel: "tpu7x",
+					tpuTopologyLabel:       "2x2x4",
+				},
+				affinity: sliceIn,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				rc := &rayv1.RayCluster{
+					ObjectMeta: metav1.ObjectMeta{Name: "pinned-topology", Namespace: "default"},
+					Spec: rayv1.RayClusterSpec{
+						WorkerGroupSpecs: []rayv1.WorkerGroupSpec{
+							makeWorkerGroup("wg", 4, map[string]string{
+								tpuSubsliceTopologyAnnotation: "2x2x4",
+							}, tc.nodeSelector, tc.affinity),
+						},
+					},
+				}
+				server := NewTPUWebhookServer(setupInformer(), setupNodeInformer(tc.nodes...))
+				resp := validateCluster(t, server, rc)
+				assert.Equal(t, tc.wantMessage == "", resp.Allowed)
+				assert.Equal(t, tc.wantMessage, resp.Result.Message)
+			})
+		}
+	})
 }
