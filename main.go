@@ -96,6 +96,9 @@ const (
 	gkeTPUAcceleratorLabel = gkeLabelPrefix + "gke-tpu-accelerator"
 	gkeNodePoolLabel       = gkeLabelPrefix + "gke-nodepool"
 
+	// GKE Dynamic Slicing: slice-controller sets this label to the Slice name on active Slice nodes.
+	gkeTPUSliceLabel = gkeLabelPrefix + "gke-tpu-slice"
+
 	// Topology labels.
 	gceTopologyBlockLabel    = gkeLabelPrefix + "gce-topology-block"
 	gceTopologySubblockLabel = gkeLabelPrefix + "gce-topology-subblock"
@@ -132,6 +135,70 @@ func hasKueueTASSchedulingGate(pod *corev1.Pod) bool {
 		}
 	}
 	return false
+}
+
+// getPodTopology returns the target slice topology from the subslice annotation if set,
+// falling back to the gke-tpu-topology nodeSelector.
+func getPodTopology(annotations, nodeSelector map[string]string) string {
+	if topology, ok := annotations[tpuSubsliceTopologyAnnotation]; ok {
+		return topology
+	}
+	return nodeSelector[tpuTopologyLabel]
+}
+
+// requiresNodeLabel returns true if every node podSpec can schedule to must carry key, either
+// via a non-empty nodeSelector entry or via In (with non-empty Values) or Exists in every required
+// nodeAffinity term (terms are ORed). Explicit In/non-empty checks also guard validateRayCluster,
+// which runs on the RayCluster CRD before Pod API validation.
+func requiresNodeLabel(podSpec *corev1.PodSpec, key string) bool {
+	if podSpec.NodeSelector[key] != "" {
+		return true
+	}
+	if podSpec.Affinity == nil || podSpec.Affinity.NodeAffinity == nil ||
+		podSpec.Affinity.NodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution == nil {
+		return false
+	}
+	terms := podSpec.Affinity.NodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution.NodeSelectorTerms
+	for _, term := range terms {
+		if !slices.ContainsFunc(term.MatchExpressions, func(e corev1.NodeSelectorRequirement) bool {
+			return e.Key == key &&
+				((e.Operator == corev1.NodeSelectorOpIn && len(e.Values) > 0 && !slices.Contains(e.Values, "")) ||
+					e.Operator == corev1.NodeSelectorOpExists)
+		}) {
+			return false
+		}
+	}
+	return len(terms) > 0
+}
+
+// targetsDynamicSlice returns true if the Pod targets whole active GKE Dynamic Slicing slices: it
+// requires the slice label and sets gke-tpu-slice-topology equal to the selected gke-tpu-topology.
+// Callers handle Kueue TAS, skip-tpu-webhook-check, and slice-scheduler before calling it.
+func targetsDynamicSlice(annotations map[string]string, podSpec *corev1.PodSpec) bool {
+	if !requiresNodeLabel(podSpec, gkeTPUSliceLabel) {
+		return false
+	}
+	// slice-controller sets gke-tpu-topology to the Slice shape; matching it confines the Pod to
+	// slices of that shape, while a different or missing value keeps static subslice handling.
+	subslice := annotations[tpuSubsliceTopologyAnnotation]
+	return subslice != "" && subslice == podSpec.NodeSelector[tpuTopologyLabel]
+}
+
+// validateDynamicSliceAnnotation enforces GKE's Dynamic Slicing contract for multi-host worker
+// groups targeting gke-tpu-slice: pods must set gke-tpu-slice-topology so GKE injects slice
+// topology environment variables.
+func validateDynamicSliceAnnotation(annotations map[string]string, podSpec *corev1.PodSpec, numOfHosts int) error {
+	if numOfHosts <= 1 || !requiresNodeLabel(podSpec, gkeTPUSliceLabel) {
+		return nil
+	}
+	if annotations[tpuSubsliceTopologyAnnotation] == "" {
+		return fmt.Errorf(
+			"multi-host TPU worker groups targeting %q must set annotation %q matching %q "+
+				"so GKE injects slice topology env vars",
+			gkeTPUSliceLabel, tpuSubsliceTopologyAnnotation, tpuTopologyLabel,
+		)
+	}
+	return nil
 }
 
 var (
@@ -493,40 +560,46 @@ func makeLabelSelectorRequirement(key string, op metav1.LabelSelectorOperator, v
 	}
 }
 
-// getGKETopologyKey returns the first GKE topology key found in the Pod's affinity,
-// defaulting to the nodepool key if none are found.
-func getGKETopologyKey(pod *corev1.Pod) string {
+// getGKETopologyKey returns the first GKE topology key found in the Pod's required podAffinity
+// (with explicit=true), defaulting to the nodepool key (with explicit=false) if none are found.
+func getGKETopologyKey(pod *corev1.Pod) (string, bool) {
 	// Use explicit user-configured podAffinity if present.
 	if pod.Spec.Affinity != nil && pod.Spec.Affinity.PodAffinity != nil {
 		for _, term := range pod.Spec.Affinity.PodAffinity.RequiredDuringSchedulingIgnoredDuringExecution {
 			if strings.HasPrefix(term.TopologyKey, gkeLabelPrefix) {
-				return term.TopologyKey
+				return term.TopologyKey, true
 			}
 		}
 	}
 
 	// Use GKE label mapping one pod set to a node pool by default.
-	return gkeNodePoolLabel
+	return gkeNodePoolLabel, false
 }
 
 // injectAffinity injects pod affinity and anti-affinity scheduling constraints using replicaIndex and cluster labels
 // to ensure TPU Pods from the same multi-host replica are co-located.
 func (t *TPUWebhookServer) injectAffinity(pod *corev1.Pod, replicaIndex int, numOfHosts int, workerGroupName string, patches *[]patch) error {
-	// Skip affinity and anti-affinity injection if the pod is managed by Kueue TAS, Dynamic Slicing, or slice-scheduler.
-	// Kueue TAS and slice-scheduler handle placement and assign exact hostnames, so injecting synthetic
-	// affinity rules interferes with topology-aware bin-packing and multi-worker-group architectures.
+	// Skip affinity and anti-affinity injection if the pod is managed by Kueue TAS (with or without
+	// Dynamic Slicing), skip-tpu-webhook-check, or slice-scheduler. Those controllers handle
+	// placement and assign exact hostnames, so injecting synthetic affinity interferes with them.
 	if isDynamicSlicingOrKueueTASManaged(pod.Annotations) || hasKueueTASSchedulingGate(pod) || pod.Spec.SchedulerName == sliceSchedulerName {
 		return nil
 	}
+	if err := validateDynamicSliceAnnotation(pod.Annotations, &pod.Spec, numOfHosts); err != nil {
+		return err
+	}
 
 	clusterName := pod.Labels[utils.RayClusterLabelKey]
-	topologyKey := getGKETopologyKey(pod)
+	topologyKey, explicit := getGKETopologyKey(pod)
+	dynamicSlice := targetsDynamicSlice(pod.Annotations, &pod.Spec)
+	if dynamicSlice && !explicit {
+		// A node pool can hold several slices and a slice can span node pools, so scope to the slice.
+		topologyKey = gkeTPUSliceLabel
+	}
 
-	// If the current topology key is the default nodepool, attempt to discover a more specific one (block/subblock).
-	// Skip if the pod is managed by Kueue TAS or Dynamic Slicing.
-	_, subsliceRequested := pod.Annotations[tpuSubsliceTopologyAnnotation]
-	subsliceWithKueue := isDynamicSlicingOrKueueTASManaged(pod.Annotations)
-	if subsliceRequested && !subsliceWithKueue {
+	// Discover a more specific GCE topology key (host/subblock/block, or nodepool if unambiguous)
+	// when carving a subslice and not targeting a whole Dynamic Slicing Slice CR.
+	if _, subsliceRequested := pod.Annotations[tpuSubsliceTopologyAnnotation]; subsliceRequested && !dynamicSlice {
 		selector := labels.SelectorFromSet(pod.Spec.NodeSelector)
 		nodes, err := t.nodeLister.List(selector)
 		if err == nil && len(nodes) > 0 {
@@ -568,7 +641,7 @@ func (t *TPUWebhookServer) injectAffinity(pod *corev1.Pod, replicaIndex int, num
 		affinityLabelValue = fmt.Sprintf("%s-%d", workerGroupName, replicaIndex)
 	}
 
-	// Co-schedule on a node-pool Pods with the same unique replica name and RayCluster
+	// Co-schedule Pods with the same unique replica name and RayCluster in one topologyKey domain.
 	replicaIn := makeLabelSelectorRequirement(affinityLabelKey, metav1.LabelSelectorOpIn, affinityLabelValue)
 	clusterIn := makeLabelSelectorRequirement(utils.RayClusterLabelKey, metav1.LabelSelectorOpIn, clusterName)
 	podAffinityTerm := corev1.PodAffinityTerm{
@@ -578,7 +651,7 @@ func (t *TPUWebhookServer) injectAffinity(pod *corev1.Pod, replicaIndex int, num
 		TopologyKey: topologyKey,
 	}
 
-	// Avoid scheduling on a node-pool with Pods of a different replica name label
+	// Avoid sharing a topologyKey domain with Pods of a different replica name label.
 	replicaNotIn := makeLabelSelectorRequirement(affinityLabelKey, metav1.LabelSelectorOpNotIn, affinityLabelValue)
 	clusterNotIn := makeLabelSelectorRequirement(utils.RayClusterLabelKey, metav1.LabelSelectorOpNotIn, clusterName)
 	replicaExists := makeLabelSelectorRequirement(affinityLabelKey, metav1.LabelSelectorOpExists)
@@ -595,7 +668,7 @@ func (t *TPUWebhookServer) injectAffinity(pod *corev1.Pod, replicaIndex int, num
 			TopologyKey: topologyKey,
 		},
 		{
-			// Repel Pods from different RayClusters from scheduling to this node pool.
+			// Repel Pods from different RayClusters from this topologyKey domain.
 			LabelSelector: &metav1.LabelSelector{
 				MatchExpressions: []metav1.LabelSelectorRequirement{
 					clusterNotIn,
@@ -658,10 +731,7 @@ func checkWorkersMatchTopology(clusterName string, namespace string, workerGroup
 		return false, errors.New("Container path not specified")
 	}
 	if containerRequestingTPUs(containers...) {
-		topology, ok := workerGroupSpec.Template.Annotations[tpuSubsliceTopologyAnnotation]
-		if !ok {
-			topology = workerGroupSpec.Template.Spec.NodeSelector[tpuTopologyLabel]
-		}
+		topology := getPodTopology(workerGroupSpec.Template.Annotations, workerGroupSpec.Template.Spec.NodeSelector)
 		klog.V(0).InfoS("checkWorkersMatchTopology", "RayCluster", namespace+"/"+clusterName, "topology", topology, "NumOfHosts", numHosts)
 		if topology == "" {
 			err := errors.New("TPU topology not specified")
@@ -724,12 +794,41 @@ func (t *TPUWebhookServer) validateRayCluster(admissionReview *admissionv1.Admis
 			break
 		}
 
-		// If sub-slicing is requested, ensure we can find a satisfying topology key.
-		// Skip if the cluster or worker group is managed by Kueue TAS, Dynamic Slicing, or slice-scheduler.
-		desiredSubslice, subsliceRequested := workerGroupSpec.Template.Annotations[tpuSubsliceTopologyAnnotation]
-		clusterSubsliceWithKueue := isDynamicSlicingOrKueueTASManaged(raycluster.Annotations)
-		workerGroupSubsliceWithKueue := isDynamicSlicingOrKueueTASManaged(workerGroupSpec.Template.Annotations)
-		if subsliceRequested && !(clusterSubsliceWithKueue || workerGroupSubsliceWithKueue || workerGroupSpec.Template.Spec.SchedulerName == sliceSchedulerName) {
+		// Skip placement and subslice checks when the Pod template is managed by Kueue TAS,
+		// skip-tpu-webhook-check, or slice-scheduler.
+		annotations := workerGroupSpec.Template.Annotations
+		podSpec := &workerGroupSpec.Template.Spec
+		if isDynamicSlicingOrKueueTASManaged(annotations) || podSpec.SchedulerName == sliceSchedulerName {
+			continue
+		}
+
+		// KubeRay does not copy RayCluster annotations to Pods, so cluster-level bypasses skip only
+		// the subslice check below; injectAffinity enforces this one on every worker Pod.
+		if err := validateDynamicSliceAnnotation(annotations, podSpec, int(workerGroupSpec.NumOfHosts)); err != nil {
+			admit = false
+			status = "Failure"
+			message = err.Error()
+			break
+		}
+		if isDynamicSlicingOrKueueTASManaged(raycluster.Annotations) {
+			continue
+		}
+
+		admitErr, err := t.checkPinnedSliceTopology(podSpec.NodeSelector)
+		if err != nil {
+			return nil, err
+		}
+		if admitErr != nil {
+			admit = false
+			status = "Failure"
+			message = admitErr.Error()
+			break
+		}
+
+		// If sub-slicing is requested and not targeting a whole Dynamic Slicing slice, ensure we
+		// can find a satisfying static topology key.
+		desiredSubslice, subsliceRequested := annotations[tpuSubsliceTopologyAnnotation]
+		if subsliceRequested && !targetsDynamicSlice(annotations, podSpec) {
 			warning, admitErr, err := t.checkSubsliceAffinity(workerGroupSpec, desiredSubslice)
 			if err != nil {
 				return nil, err
@@ -803,6 +902,27 @@ func (t *TPUWebhookServer) checkSubsliceAffinity(workerGroupSpec ray.WorkerGroup
 	klog.V(0).Infof("subslice (type=%q, parent=%q, slice=%q) -> %q", tpuType, parentTopology, desiredSubslice, topologyKey)
 
 	return "", nil, nil
+}
+
+// checkPinnedSliceTopology returns an admission error when nodeSelector pins a Slice whose
+// labeled nodes all carry a different gke-tpu-topology, because default-scheduler can never
+// place such a worker group. slice-controller sets both labels in one node patch after the
+// Slice becomes ACTIVE, so a Slice without labeled nodes is still forming and is not checked.
+func (t *TPUWebhookServer) checkPinnedSliceTopology(nodeSelector map[string]string) (admitErr, err error) {
+	sliceName, topology := nodeSelector[gkeTPUSliceLabel], nodeSelector[tpuTopologyLabel]
+	if sliceName == "" || topology == "" {
+		return nil, nil
+	}
+	nodes, err := t.nodeLister.List(labels.SelectorFromSet(labels.Set{gkeTPUSliceLabel: sliceName}))
+	if err != nil {
+		return nil, err
+	}
+	matches := func(n *corev1.Node) bool { return n.Labels[tpuTopologyLabel] == topology }
+	if len(nodes) == 0 || slices.ContainsFunc(nodes, matches) {
+		return nil, nil
+	}
+	return fmt.Errorf("nodes of slice %q carry %s %q, not the requested %q",
+		sliceName, tpuTopologyLabel, nodes[0].Labels[tpuTopologyLabel], topology), nil
 }
 
 // sliceIsSubset returns true if the parent slice is dimensionally at least as
@@ -1078,10 +1198,7 @@ func (t *TPUWebhookServer) mutatePod(admissionReview *admissionv1.AdmissionRevie
 		return nil, errors.New("Ray Pod created by KubeRay missing Group label")
 	}
 	namespace := pod.Namespace
-	topology, ok := pod.Annotations[tpuSubsliceTopologyAnnotation]
-	if !ok {
-		topology = pod.Spec.NodeSelector[tpuTopologyLabel]
-	}
+	topology := getPodTopology(pod.Annotations, pod.Spec.NodeSelector)
 	if topology == "" {
 		return nil, errors.New("Ray Pod created by KubeRay missing TPU topology nodeSelector")
 	}
