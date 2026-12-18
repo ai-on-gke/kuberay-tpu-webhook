@@ -8,7 +8,9 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/base64"
 	"encoding/pem"
+	"io"
 	"math/big"
 	"net"
 	"net/http"
@@ -16,6 +18,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"encoding/json"
@@ -4068,5 +4071,205 @@ func Test_SliceScheduler_MutatePod_And_Validate(t *testing.T) {
 		assert.NoError(t, err)
 		assert.True(t, respRC.Allowed)
 		assert.Empty(t, respRC.Warnings)
+	})
+}
+
+// repeatingJSONReader streams a synthetic JSON object `{"padding":"aaa..."}` of totalSize
+// bytes without allocating the full payload in memory, while tracking total bytes read.
+type repeatingJSONReader struct {
+	totalSize int64
+	read      atomic.Int64
+}
+
+func (r *repeatingJSONReader) Read(p []byte) (int, error) {
+	pos := r.read.Load()
+	if pos >= r.totalSize {
+		return 0, io.EOF
+	}
+	const prefix = `{"padding":"`
+	const suffix = `"}`
+	n := 0
+	for n < len(p) && pos < r.totalSize {
+		switch {
+		case pos < int64(len(prefix)):
+			p[n] = prefix[pos]
+		case pos >= r.totalSize-int64(len(suffix)):
+			p[n] = suffix[pos-(r.totalSize-int64(len(suffix)))]
+		default:
+			p[n] = 'a'
+		}
+		n++
+		pos++
+	}
+	r.read.Store(pos)
+	return n, nil
+}
+
+func TestWebhookRequestBodySizeLimit(t *testing.T) {
+	server := NewTPUWebhookServer(setupInformer(), setupNodeInformer())
+
+	// Build valid Pod and RayCluster AdmissionReview payloads.
+	validPod := getTestCPUWorker("test-cluster", "cpu-group", "default")
+	podAR := getTestAdmissionReview("Pod", "CREATE")
+	podAR.Request.Object.Raw, _ = json.Marshal(validPod)
+	validPodBody, err := json.Marshal(podAR)
+	assert.NoError(t, err)
+
+	validRC := &rayv1.RayCluster{
+		ObjectMeta: metav1.ObjectMeta{Name: "rc-test", Namespace: "default"},
+	}
+	rcAR := getTestAdmissionReview("RayCluster", "CREATE")
+	rcAR.Request.Object.Raw, _ = json.Marshal(validRC)
+	validRCBody, err := json.Marshal(rcAR)
+	assert.NoError(t, err)
+
+	endpoints := []struct {
+		name      string
+		path      string
+		handler   http.HandlerFunc
+		validBody []byte
+	}{
+		{
+			name:      "mutate",
+			path:      "/mutate",
+			handler:   server.Mutate,
+			validBody: validPodBody,
+		},
+		{
+			name:      "validate",
+			path:      "/validate",
+			handler:   server.Validate,
+			validBody: validRCBody,
+		},
+	}
+
+	for _, ep := range endpoints {
+		t.Run(ep.name+"/rejects oversized request with Content-Length without reading body", func(t *testing.T) {
+			reader := &repeatingJSONReader{totalSize: maxRequestBodyBytes + 1}
+			req := httptest.NewRequest(http.MethodPost, ep.path, reader)
+			req.ContentLength = maxRequestBodyBytes + 1
+			w := httptest.NewRecorder()
+
+			ep.handler(w, req)
+
+			assert.Equal(t, http.StatusRequestEntityTooLarge, w.Code)
+			assert.Equal(t, int64(0), reader.read.Load(), "should reject via Content-Length before reading body")
+		})
+
+		t.Run(ep.name+"/rejects oversized chunked stream with bounded reads", func(t *testing.T) {
+			// Simulate a 100 MiB chunked JSON payload (unknown Content-Length).
+			reader := &repeatingJSONReader{totalSize: 100 * 1024 * 1024}
+			req := httptest.NewRequest(http.MethodPost, ep.path, io.NopCloser(reader))
+			req.ContentLength = -1
+			w := httptest.NewRecorder()
+
+			ep.handler(w, req)
+
+			assert.Equal(t, http.StatusRequestEntityTooLarge, w.Code)
+			assert.LessOrEqual(t, reader.read.Load(), int64(maxRequestBodyBytes+1),
+				"must stop reading once maxRequestBodyBytes is exceeded")
+		})
+
+		t.Run(ep.name+"/accepts valid payload at exact maxRequestBodyBytes limit", func(t *testing.T) {
+			// Pad valid JSON with leading spaces up to exactly maxRequestBodyBytes bytes.
+			padLen := maxRequestBodyBytes - len(ep.validBody)
+			exactBody := make([]byte, maxRequestBodyBytes)
+			for i := 0; i < padLen; i++ {
+				exactBody[i] = ' '
+			}
+			copy(exactBody[padLen:], ep.validBody)
+
+			req := httptest.NewRequest(http.MethodPost, ep.path, bytes.NewReader(exactBody))
+			w := httptest.NewRecorder()
+
+			ep.handler(w, req)
+
+			assert.Equal(t, http.StatusOK, w.Code)
+		})
+
+		t.Run(ep.name+"/rejects nil body with 400", func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodPost, ep.path, nil)
+			req.Body = nil
+			w := httptest.NewRecorder()
+
+			ep.handler(w, req)
+
+			assert.Equal(t, http.StatusBadRequest, w.Code)
+		})
+
+		t.Run(ep.name+"/rejects malformed JSON with 400", func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodPost, ep.path, strings.NewReader("{invalid"))
+			w := httptest.NewRecorder()
+
+			ep.handler(w, req)
+
+			assert.Equal(t, http.StatusBadRequest, w.Code)
+		})
+	}
+}
+
+func TestNewHTTPServerConfig(t *testing.T) {
+	server := NewTPUWebhookServer(setupInformer(), setupNodeInformer())
+	tlsCfg := &tls.Config{MinVersion: tls.VersionTLS12}
+
+	srv := newHTTPServer(server, tlsCfg)
+
+	assert.Equal(t, maxRequestHeaderBytes, srv.MaxHeaderBytes)
+	assert.Equal(t, serverReadHeaderTimeout, srv.ReadHeaderTimeout)
+	assert.Equal(t, serverReadTimeout, srv.ReadTimeout)
+	assert.Equal(t, serverWriteTimeout, srv.WriteTimeout)
+	assert.Equal(t, serverIdleTimeout, srv.IdleTimeout)
+	assert.Equal(t, tlsCfg, srv.TLSConfig)
+
+	t.Run("buildTLSConfig enforces TLS 1.2 minimum with cert-watcher", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		origCertFile, origKeyFile := CertFile, KeyFile
+		t.Cleanup(func() {
+			CertFile = origCertFile
+			KeyFile = origKeyFile
+		})
+
+		CertFile = filepath.Join(tmpDir, "tls.crt")
+		KeyFile = filepath.Join(tmpDir, "tls.key")
+		generateTestCertKeyPair(t, "Test-TLS-MinVersion", CertFile, KeyFile)
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		cfg, err := buildTLSConfig(ctx)
+		assert.NoError(t, err)
+		assert.Equal(t, uint16(tls.VersionTLS12), cfg.MinVersion)
+	})
+
+	t.Run("buildTLSConfig enforces TLS 1.2 minimum with static cert flags", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		origCertFile, origKeyFile, origServerCert, origServerKey := CertFile, KeyFile, ServerCert, ServerKey
+		t.Cleanup(func() {
+			CertFile = origCertFile
+			KeyFile = origKeyFile
+			ServerCert = origServerCert
+			ServerKey = origServerKey
+		})
+
+		certFilePath := filepath.Join(tmpDir, "tls.crt")
+		keyFilePath := filepath.Join(tmpDir, "tls.key")
+		generateTestCertKeyPair(t, "Test-Static-TLS-MinVersion", certFilePath, keyFilePath)
+
+		certPEM, err := os.ReadFile(certFilePath)
+		assert.NoError(t, err)
+		keyPEM, err := os.ReadFile(keyFilePath)
+		assert.NoError(t, err)
+
+		CertFile = ""
+		KeyFile = ""
+		ServerCert = base64.StdEncoding.EncodeToString(certPEM)
+		ServerKey = base64.StdEncoding.EncodeToString(keyPEM)
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		cfg, err := buildTLSConfig(ctx)
+		assert.NoError(t, err)
+		assert.Equal(t, uint16(tls.VersionTLS12), cfg.MinVersion)
 	})
 }

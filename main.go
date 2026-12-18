@@ -106,6 +106,16 @@ const (
 
 	// GKE TPU Reference Architecture scheduler name.
 	sliceSchedulerName = "slice-scheduler"
+
+	// HTTP request/server limits and timeouts.
+	// maxRequestBodyBytes matches controller-runtime's 7 MiB admission webhook limit
+	// (2 x 3 MiB max Kubernetes API objects + 1 MiB AdmissionReview overhead).
+	maxRequestBodyBytes     = 7 * 1024 * 1024
+	maxRequestHeaderBytes   = 1 << 20 // 1 MiB
+	serverReadHeaderTimeout = 10 * time.Second
+	serverReadTimeout       = 30 * time.Second
+	serverWriteTimeout      = 30 * time.Second
+	serverIdleTimeout       = 90 * time.Second
 )
 
 // isDynamicSlicingOrKueueTASManaged returns true if the object has Kueue TAS annotations
@@ -153,12 +163,41 @@ func NewTPUWebhookServer(podLister listersv1.PodLister, nodeLister listersv1.Nod
 	}
 }
 
-// Mutate handles http Request for Pod creation and writes a response
-func (t *TPUWebhookServer) Mutate(w http.ResponseWriter, r *http.Request) {
+// decodeAdmissionReview reads and decodes a size-bounded AdmissionReview JSON payload from r.Body.
+// If decoding fails or the payload exceeds maxRequestBodyBytes, it writes the appropriate HTTP
+// error response and returns false.
+func decodeAdmissionReview(w http.ResponseWriter, r *http.Request) (*admissionv1.AdmissionReview, bool) {
+	if r.Body == nil {
+		http.Error(w, "Error decoding request body", http.StatusBadRequest)
+		return nil, false
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, maxRequestBodyBytes)
+	defer r.Body.Close()
+
+	if r.ContentLength > maxRequestBodyBytes {
+		klog.Warningf("Rejected oversized webhook request with Content-Length %d exceeding limit of %d bytes", r.ContentLength, maxRequestBodyBytes)
+		http.Error(w, "Request body too large", http.StatusRequestEntityTooLarge)
+		return nil, false
+	}
+
 	admissionReview := &admissionv1.AdmissionReview{}
 	if err := json.NewDecoder(r.Body).Decode(admissionReview); err != nil {
+		var maxBytesErr *http.MaxBytesError
+		if errors.As(err, &maxBytesErr) {
+			klog.Warningf("Rejected oversized webhook request exceeding limit of %d bytes", maxRequestBodyBytes)
+			http.Error(w, "Request body too large", http.StatusRequestEntityTooLarge)
+			return nil, false
+		}
 		http.Error(w, "Error decoding request body", http.StatusBadRequest)
-		w.WriteHeader(http.StatusBadRequest)
+		return nil, false
+	}
+	return admissionReview, true
+}
+
+// Mutate handles http Request for Pod creation and writes a response
+func (t *TPUWebhookServer) Mutate(w http.ResponseWriter, r *http.Request) {
+	admissionReview, ok := decodeAdmissionReview(w, r)
+	if !ok {
 		return
 	}
 
@@ -188,10 +227,8 @@ func (t *TPUWebhookServer) Mutate(w http.ResponseWriter, r *http.Request) {
 
 // Validate handles http Request for RayCluster creation and writes a response
 func (t *TPUWebhookServer) Validate(w http.ResponseWriter, r *http.Request) {
-	admissionReview := &admissionv1.AdmissionReview{}
-	if err := json.NewDecoder(r.Body).Decode(admissionReview); err != nil {
-		http.Error(w, "Error decoding request body", http.StatusBadRequest)
-		w.WriteHeader(http.StatusBadRequest)
+	admissionReview, ok := decodeAdmissionReview(w, r)
+	if !ok {
 		return
 	}
 
@@ -1365,6 +1402,7 @@ func buildTLSConfig(ctx context.Context) (*tls.Config, error) {
 		}()
 
 		return &tls.Config{
+			MinVersion:     tls.VersionTLS12,
 			GetCertificate: cw.GetCertificate,
 		}, nil
 	}
@@ -1400,6 +1438,7 @@ func buildTLSConfig(ctx context.Context) (*tls.Config, error) {
 	}
 
 	return &tls.Config{
+		MinVersion:   tls.VersionTLS12,
 		Certificates: []tls.Certificate{cert},
 	}, nil
 }
@@ -1656,15 +1695,30 @@ func (t *TPUTopology) subsliceAffinityKey(numHosts int) (string, error) {
 	return "", fmt.Errorf("could not find affinity rule to schedule %d hosts", numHosts)
 }
 
-// startServer sets up and runs the webhook's HTTP server.
-func startServer(tpuWebhookServer *TPUWebhookServer) error {
-	klog.V(0).Info("Starting KubeRay TPU webhook server...")
+// newHTTPServer builds the webhook's HTTP server with handlers, limits, and timeouts.
+func newHTTPServer(tpuWebhookServer *TPUWebhookServer, tlsConfig *tls.Config) *http.Server {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprint(w, "kuberay-tpu-webhook")
 	})
 	mux.HandleFunc("/mutate", tpuWebhookServer.Mutate)
 	mux.HandleFunc("/validate", tpuWebhookServer.Validate)
+
+	return &http.Server{
+		Addr:              BindAddr,
+		Handler:           mux,
+		TLSConfig:         tlsConfig,
+		MaxHeaderBytes:    maxRequestHeaderBytes,
+		ReadHeaderTimeout: serverReadHeaderTimeout,
+		ReadTimeout:       serverReadTimeout,
+		WriteTimeout:      serverWriteTimeout,
+		IdleTimeout:       serverIdleTimeout,
+	}
+}
+
+// startServer sets up and runs the webhook's HTTP server.
+func startServer(tpuWebhookServer *TPUWebhookServer) error {
+	klog.V(0).Info("Starting KubeRay TPU webhook server...")
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -1674,11 +1728,7 @@ func startServer(tpuWebhookServer *TPUWebhookServer) error {
 		return fmt.Errorf("failed to build TLS config: %w", err)
 	}
 
-	srv := &http.Server{
-		Addr:      BindAddr,
-		Handler:   mux,
-		TLSConfig: tlsConfig,
-	}
+	srv := newHTTPServer(tpuWebhookServer, tlsConfig)
 
 	klog.Infof("HTTPS server listening on %s", BindAddr)
 	return srv.ListenAndServeTLS("", "")
