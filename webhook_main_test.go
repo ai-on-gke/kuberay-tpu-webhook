@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/rand"
@@ -33,6 +34,7 @@ import (
 	rayv1 "github.com/ray-project/kuberay/ray-operator/apis/ray/v1"
 	"github.com/ray-project/kuberay/ray-operator/controllers/ray/utils"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	admissionv1 "k8s.io/api/admission/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
@@ -4208,6 +4210,78 @@ func TestWebhookRequestBodySizeLimit(t *testing.T) {
 	}
 }
 
+func TestWebhookRequestBodySizeLimitStalledClient(t *testing.T) {
+	// Use a multi-second timeout so -race has headroom to read 7 MiB before hitting the limit,
+	// while a stalled handler blocked until ReadTimeout still fails promptLimit and gets EOF.
+	const timeout = 5 * time.Second
+	const promptLimit = 3 * time.Second
+
+	webhook := NewTPUWebhookServer(setupInformer(), setupNodeInformer())
+	ts := httptest.NewUnstartedServer(newHTTPServer(webhook, nil).Handler)
+	ts.Config.ReadTimeout = timeout
+	ts.Config.WriteTimeout = timeout
+	ts.Start()
+	defer ts.Close()
+
+	addr := ts.Listener.Addr().String()
+	const prefix = `{"padding":"`
+	oversized := make([]byte, maxRequestBodyBytes+1)
+	copy(oversized, prefix)
+	for i := len(prefix); i < len(oversized); i++ {
+		oversized[i] = 'a'
+	}
+
+	assertPrompt413 := func(t *testing.T, writeReq func(conn net.Conn)) {
+		t.Helper()
+		conn, err := net.DialTimeout("tcp", addr, time.Second)
+		require.NoError(t, err)
+		defer conn.Close()
+
+		require.NoError(t, conn.SetDeadline(time.Now().Add(timeout+2*time.Second)))
+		writeReq(conn)
+		sentAt := time.Now()
+
+		req, err := http.NewRequest(http.MethodPost, "http://"+addr+"/mutate", nil)
+		require.NoError(t, err)
+		resp, err := http.ReadResponse(bufio.NewReader(conn), req)
+		elapsed := time.Since(sentAt)
+		require.NoError(t, err, "expected 413 response after %v", elapsed)
+		defer resp.Body.Close()
+		_, _ = io.Copy(io.Discard, resp.Body)
+
+		assert.Equal(t, http.StatusRequestEntityTooLarge, resp.StatusCode)
+		// http.ReadResponse strips Connection: close from resp.Header into resp.Close.
+		assert.True(t, resp.Close, "expected Connection: close")
+		assert.Less(t, elapsed, promptLimit, "expected 413 before ReadTimeout (%v), got %v", timeout, elapsed)
+	}
+
+	t.Run("stalled oversized chunked POST without terminator", func(t *testing.T) {
+		assertPrompt413(t, func(conn net.Conn) {
+			headers := fmt.Sprintf(
+				"POST /mutate HTTP/1.1\r\nHost: %s\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n%x\r\n",
+				addr, len(oversized)+1024,
+			)
+			_, err := io.WriteString(conn, headers)
+			require.NoError(t, err)
+			_, err = conn.Write(oversized)
+			require.NoError(t, err)
+			// Intentionally omit the remaining chunk bytes and terminating 0\r\n\r\n.
+		})
+	})
+
+	t.Run("stalled oversized Content-Length with zero body bytes", func(t *testing.T) {
+		assertPrompt413(t, func(conn net.Conn) {
+			headers := fmt.Sprintf(
+				"POST /mutate HTTP/1.1\r\nHost: %s\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n",
+				addr, maxRequestBodyBytes+1,
+			)
+			_, err := io.WriteString(conn, headers)
+			require.NoError(t, err)
+			// Intentionally send zero body bytes.
+		})
+	})
+}
+
 func TestNewHTTPServerConfig(t *testing.T) {
 	server := NewTPUWebhookServer(setupInformer(), setupNodeInformer())
 	tlsCfg := &tls.Config{MinVersion: tls.VersionTLS12}
@@ -4237,7 +4311,7 @@ func TestNewHTTPServerConfig(t *testing.T) {
 		defer cancel()
 
 		cfg, err := buildTLSConfig(ctx)
-		assert.NoError(t, err)
+		require.NoError(t, err)
 		assert.Equal(t, uint16(tls.VersionTLS12), cfg.MinVersion)
 	})
 
@@ -4269,7 +4343,7 @@ func TestNewHTTPServerConfig(t *testing.T) {
 		defer cancel()
 
 		cfg, err := buildTLSConfig(ctx)
-		assert.NoError(t, err)
+		require.NoError(t, err)
 		assert.Equal(t, uint16(tls.VersionTLS12), cfg.MinVersion)
 	})
 }

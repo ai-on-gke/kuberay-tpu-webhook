@@ -171,17 +171,17 @@ func decodeAdmissionReview(w http.ResponseWriter, r *http.Request) (*admissionv1
 		http.Error(w, "Error decoding request body", http.StatusBadRequest)
 		return nil, false
 	}
-	r.Body = http.MaxBytesReader(w, r.Body, maxRequestBodyBytes)
-	defer r.Body.Close()
-
 	if r.ContentLength > maxRequestBodyBytes {
 		klog.Warningf("Rejected oversized webhook request with Content-Length %d exceeding limit of %d bytes", r.ContentLength, maxRequestBodyBytes)
 		http.Error(w, "Request body too large", http.StatusRequestEntityTooLarge)
 		return nil, false
 	}
 
+	// Skip defer Close (blocks chunked 413 flush); keep r.Body as *http.body so net/http skips oversized unread drain.
+	body := http.MaxBytesReader(w, r.Body, maxRequestBodyBytes)
+
 	admissionReview := &admissionv1.AdmissionReview{}
-	if err := json.NewDecoder(r.Body).Decode(admissionReview); err != nil {
+	if err := json.NewDecoder(body).Decode(admissionReview); err != nil {
 		var maxBytesErr *http.MaxBytesError
 		if errors.As(err, &maxBytesErr) {
 			klog.Warningf("Rejected oversized webhook request exceeding limit of %d bytes", maxRequestBodyBytes)
