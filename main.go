@@ -26,6 +26,7 @@ import (
 	"fmt"
 	"maps"
 	"math"
+	"mime"
 	"net/http"
 	"os"
 	"slices"
@@ -163,6 +164,43 @@ func NewTPUWebhookServer(podLister listersv1.PodLister, nodeLister listersv1.Nod
 	}
 }
 
+// rejectAdmissionRequest writes an HTTP error response for a rejected admission request.
+// For HTTP/1.x requests that may carry a body (including chunked requests), it sends
+// Connection: close to skip net/http's pre-flush drain and expires the read deadline so
+// finishRequest's post-flush body close does not block until ReadTimeout.
+func rejectAdmissionRequest(w http.ResponseWriter, r *http.Request, msg string, code int) {
+	closeEarly := r.ProtoMajor == 1 && r.ContentLength != 0
+	if closeEarly {
+		w.Header().Set("Connection", "close")
+	}
+	http.Error(w, msg, code)
+	if closeEarly {
+		_ = http.NewResponseController(w).SetReadDeadline(time.Now())
+	}
+}
+
+// validateAdmissionRequest ensures an incoming admission webhook request uses POST with a
+// single application/json Content-Type header. On failure, it rejects the request before
+// reading or wrapping r.Body and returns false.
+func validateAdmissionRequest(w http.ResponseWriter, r *http.Request) bool {
+	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", http.MethodPost)
+		rejectAdmissionRequest(w, r, "Method not allowed", http.StatusMethodNotAllowed)
+		return false
+	}
+	cts := r.Header.Values("Content-Type")
+	if len(cts) != 1 {
+		rejectAdmissionRequest(w, r, "Content-Type must be application/json", http.StatusUnsupportedMediaType)
+		return false
+	}
+	mediaType, _, err := mime.ParseMediaType(cts[0])
+	if err != nil || mediaType != "application/json" {
+		rejectAdmissionRequest(w, r, "Content-Type must be application/json", http.StatusUnsupportedMediaType)
+		return false
+	}
+	return true
+}
+
 // decodeAdmissionReview reads and decodes a size-bounded AdmissionReview JSON payload from r.Body.
 // If decoding fails or the payload exceeds maxRequestBodyBytes, it writes the appropriate HTTP
 // error response and returns false.
@@ -196,6 +234,9 @@ func decodeAdmissionReview(w http.ResponseWriter, r *http.Request) (*admissionv1
 
 // Mutate handles http Request for Pod creation and writes a response
 func (t *TPUWebhookServer) Mutate(w http.ResponseWriter, r *http.Request) {
+	if !validateAdmissionRequest(w, r) {
+		return
+	}
 	admissionReview, ok := decodeAdmissionReview(w, r)
 	if !ok {
 		return
@@ -227,6 +268,9 @@ func (t *TPUWebhookServer) Mutate(w http.ResponseWriter, r *http.Request) {
 
 // Validate handles http Request for RayCluster creation and writes a response
 func (t *TPUWebhookServer) Validate(w http.ResponseWriter, r *http.Request) {
+	if !validateAdmissionRequest(w, r) {
+		return
+	}
 	admissionReview, ok := decodeAdmissionReview(w, r)
 	if !ok {
 		return
