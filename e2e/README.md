@@ -109,9 +109,9 @@ kubectl delete ns test-namespace
 
 ## TPU7x Dynamic Slicing E2E Tests
 
-Dynamic Slicing E2E tests require a TPU7x cluster with Dynamic Slicing (`PROVISION_ONLY` topology mode), Kueue, and the Kueue Slice Controller (`kueue-slice-controller`) installed. They are gated behind the `dynamic_slicing` Go build tag (`//go:build dynamic_slicing`) so they do not run during standard `-tags=e2e` runs.
+Dynamic Slicing E2E tests require a TPU7x cluster with Dynamic Slicing `PROVISION_ONLY` topology mode and Slice custom resources from `slices.accelerator.gke.io`. Kueue and `kueue-slice-controller` are required for the Kueue TAS tests, while `TestDynamicSlicing_DefaultScheduler` provisions standalone Slice custom resources directly with `default-scheduler`.
 
-Each test creates its own `RayCluster` or `RayJob` from `e2e/manifests/dynamic-slicing/`, ensures a `LocalQueue` exists in `TEST_NAMESPACE` (default `default`), and cleans up all workloads, pods, and active `Slice` reservations before the next test runs.
+All Dynamic Slicing tests use the `dynamic_slicing` Go build tag so they do not run during `-tags=e2e` runs. Kueue-based tests create a RayCluster or RayJob from `e2e/manifests/dynamic-slicing/` and ensure a LocalQueue exists in `TEST_NAMESPACE` defaulting to `default`. Every test cleans up all workloads, pods, and active Slice reservations before the next test runs.
 
 ### Dynamic Slicing Cluster Requirements
 
