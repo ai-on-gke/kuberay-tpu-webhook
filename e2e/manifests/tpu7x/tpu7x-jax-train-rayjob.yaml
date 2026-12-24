@@ -10,6 +10,22 @@ spec:
       TOPOLOGY: "2x2x1"
       NUM_WORKERS: "1"
       RESOURCES_PER_WORKER: "4"
+  submitterPodTemplate:
+    spec:
+      restartPolicy: Never
+      containers:
+      - name: ray-job-submitter
+        image: rayproject/ray:nightly-py312-tpu
+        env:
+        - name: RAY_AUTH_MODE
+          value: disabled
+        resources:
+          requests:
+            cpu: "500m"
+            memory: "200Mi"
+          limits:
+            cpu: "1"
+            memory: "1Gi"
   rayClusterSpec:
 
     headGroupSpec:
@@ -19,6 +35,9 @@ spec:
           containers:
           - name: ray-head
             image: rayproject/ray:nightly-py312-tpu
+            env:
+            - name: RAY_AUTH_MODE
+              value: disabled
             volumeMounts:
             - name: script-vol
               mountPath: /app
@@ -43,6 +62,9 @@ spec:
           containers:
           - name: ray-worker
             image: rayproject/ray:nightly-py312-tpu
+            env:
+            - name: RAY_AUTH_MODE
+              value: disabled
             securityContext:
               privileged: true
             resources:

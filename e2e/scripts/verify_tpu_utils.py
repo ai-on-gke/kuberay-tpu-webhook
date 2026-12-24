@@ -2,6 +2,7 @@ import logging
 import math
 import os
 import sys
+import time
 from typing import Any, Dict, List, Tuple
 
 import jax
@@ -47,6 +48,38 @@ def discover_tpu_topology_info(
         )
 
     return tpu_nodes, first_node, topology, accelerator_type
+
+
+def wait_for_tpu_slice_nodes(
+    timeout_s: float = 120.0,
+    poll_interval_s: float = 2.0,
+) -> List[Dict[str, Any]]:
+    """Polls Ray GCS until at least one complete TPU slice has registered."""
+    deadline = time.monotonic() + timeout_s
+    nodes: List[Dict[str, Any]] = []
+    while True:
+        nodes = ray.nodes()
+        try:
+            _, first_node, topology, accelerator_type = discover_tpu_topology_info(
+                nodes
+            )
+            tpu_version = ray_tpu.get_tpu_version_from_type(accelerator_type)
+            chips_per_node = int(first_node.get("Resources", {}).get("TPU", 4))
+            hosts_per_slice, _ = ray_tpu.get_tpu_worker_resources(
+                topology=topology,
+                accelerator_type=tpu_version,
+                chips_per_vm=chips_per_node,
+            )
+            slice_name = ray_tpu.get_tpu_slice_name_from_node(first_node)
+            if slice_name is not None:
+                slice_nodes = ray_tpu.get_tpu_nodes_for_slice(slice_name, nodes=nodes)
+                if len(slice_nodes) >= hosts_per_slice:
+                    return nodes
+        except RuntimeError:
+            pass
+        if time.monotonic() >= deadline:
+            return nodes
+        time.sleep(poll_interval_s)
 
 
 # Define remote task to run JAX on physical worker nodes
@@ -108,7 +141,7 @@ def main():
     ray.init()
 
     logger.info("Discovering cluster topology dynamically from Ray...")
-    nodes = ray.nodes()
+    nodes = wait_for_tpu_slice_nodes()
     logger.info("  Ray Nodes GCS database: %s", nodes)
 
     (
