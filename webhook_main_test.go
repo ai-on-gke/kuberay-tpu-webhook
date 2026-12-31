@@ -3103,6 +3103,7 @@ func TestLegacyMutateGracefulDegradation(t *testing.T) {
 
 			body, _ := json.Marshal(admissionReview)
 			req := httptest.NewRequest("POST", "/mutate", bytes.NewReader(body))
+			req.Header.Set("Content-Type", "application/json")
 			w := httptest.NewRecorder()
 
 			wg.Go(func() { tpuWebhookServer.Mutate(w, req) })
@@ -3162,6 +3163,7 @@ func TestMutatePodLoad(t *testing.T) {
 
 				body, _ := json.Marshal(admissionReview)
 				req := httptest.NewRequest("POST", "/mutate", bytes.NewReader(body))
+				req.Header.Set("Content-Type", "application/json")
 				w := httptest.NewRecorder()
 
 				tpuWebhookServer.Mutate(w, req)
@@ -4149,6 +4151,7 @@ func TestWebhookRequestBodySizeLimit(t *testing.T) {
 		t.Run(ep.name+"/rejects oversized request with Content-Length without reading body", func(t *testing.T) {
 			reader := &repeatingJSONReader{totalSize: maxRequestBodyBytes + 1}
 			req := httptest.NewRequest(http.MethodPost, ep.path, reader)
+			req.Header.Set("Content-Type", "application/json")
 			req.ContentLength = maxRequestBodyBytes + 1
 			w := httptest.NewRecorder()
 
@@ -4162,6 +4165,7 @@ func TestWebhookRequestBodySizeLimit(t *testing.T) {
 			// Simulate a 100 MiB chunked JSON payload (unknown Content-Length).
 			reader := &repeatingJSONReader{totalSize: 100 * 1024 * 1024}
 			req := httptest.NewRequest(http.MethodPost, ep.path, io.NopCloser(reader))
+			req.Header.Set("Content-Type", "application/json")
 			req.ContentLength = -1
 			w := httptest.NewRecorder()
 
@@ -4182,6 +4186,7 @@ func TestWebhookRequestBodySizeLimit(t *testing.T) {
 			copy(exactBody[padLen:], ep.validBody)
 
 			req := httptest.NewRequest(http.MethodPost, ep.path, bytes.NewReader(exactBody))
+			req.Header.Set("Content-Type", "application/json")
 			w := httptest.NewRecorder()
 
 			ep.handler(w, req)
@@ -4191,6 +4196,7 @@ func TestWebhookRequestBodySizeLimit(t *testing.T) {
 
 		t.Run(ep.name+"/rejects nil body with 400", func(t *testing.T) {
 			req := httptest.NewRequest(http.MethodPost, ep.path, nil)
+			req.Header.Set("Content-Type", "application/json")
 			req.Body = nil
 			w := httptest.NewRecorder()
 
@@ -4201,6 +4207,7 @@ func TestWebhookRequestBodySizeLimit(t *testing.T) {
 
 		t.Run(ep.name+"/rejects malformed JSON with 400", func(t *testing.T) {
 			req := httptest.NewRequest(http.MethodPost, ep.path, strings.NewReader("{invalid"))
+			req.Header.Set("Content-Type", "application/json")
 			w := httptest.NewRecorder()
 
 			ep.handler(w, req)
@@ -4345,5 +4352,398 @@ func TestNewHTTPServerConfig(t *testing.T) {
 		cfg, err := buildTLSConfig(ctx)
 		require.NoError(t, err)
 		assert.Equal(t, uint16(tls.VersionTLS12), cfg.MinVersion)
+	})
+}
+
+type failOnReadBody struct {
+	reads atomic.Int64
+}
+
+func (r *failOnReadBody) Read([]byte) (int, error) {
+	r.reads.Add(1)
+	return 0, errors.New("unexpected body read")
+}
+
+func TestWebhookRequestMethodAndContentTypeValidation(t *testing.T) {
+	validPod := getTestCPUWorker("test-cluster", "cpu-group", "default")
+	podAR := getTestAdmissionReview("Pod", "CREATE")
+	var err error
+	podAR.Request.Object.Raw, err = json.Marshal(validPod)
+	require.NoError(t, err)
+	validPodBody, err := json.Marshal(podAR)
+	require.NoError(t, err)
+
+	legacyTPUPod := getTestTPUWorker("state-cluster", "tpu-group", "default", "tpu-v4-podslice", "2x2x2", "4")
+	legacyPodAR := getTestAdmissionReview("Pod", "CREATE")
+	legacyPodAR.Request.Namespace = "default"
+	legacyPodAR.Request.Object.Raw, err = json.Marshal(legacyTPUPod)
+	require.NoError(t, err)
+	legacyPodBody, err := json.Marshal(legacyPodAR)
+	require.NoError(t, err)
+
+	validRC := &rayv1.RayCluster{
+		ObjectMeta: metav1.ObjectMeta{Name: "rc-test", Namespace: "default"},
+	}
+	rcAR := getTestAdmissionReview("RayCluster", "CREATE")
+	rcAR.Request.Object.Raw, err = json.Marshal(validRC)
+	require.NoError(t, err)
+	validRCBody, err := json.Marshal(rcAR)
+	require.NoError(t, err)
+
+	server := NewTPUWebhookServer(setupInformer(), setupNodeInformer())
+	mux := newHTTPServer(server, nil).Handler
+
+	endpoints := []struct {
+		name      string
+		path      string
+		handler   http.HandlerFunc
+		validBody []byte
+	}{
+		{name: "mutate", path: "/mutate", handler: server.Mutate, validBody: validPodBody},
+		{name: "validate", path: "/validate", handler: server.Validate, validBody: validRCBody},
+	}
+
+	disallowedMethods := []string{
+		http.MethodGet,
+		http.MethodPut,
+		http.MethodDelete,
+		http.MethodPatch,
+		http.MethodHead,
+	}
+
+	for _, ep := range endpoints {
+		for _, method := range disallowedMethods {
+			t.Run(ep.name+"/rejects "+method+" before body or content-type checks", func(t *testing.T) {
+				body := &failOnReadBody{}
+				req := httptest.NewRequest(method, ep.path, io.NopCloser(body))
+				req.Header.Set("Content-Type", "text/plain")
+				req.ContentLength = maxRequestBodyBytes + 1
+				w := httptest.NewRecorder()
+
+				ep.handler(w, req)
+
+				assert.Equal(t, http.StatusMethodNotAllowed, w.Code)
+				assert.Equal(t, http.MethodPost, w.Header().Get("Allow"))
+				assert.Equal(t, int64(0), body.reads.Load())
+			})
+
+			t.Run(ep.name+"/rejects "+method+" via mux", func(t *testing.T) {
+				body := &failOnReadBody{}
+				req := httptest.NewRequest(method, ep.path, io.NopCloser(body))
+				req.ContentLength = maxRequestBodyBytes + 1
+				w := httptest.NewRecorder()
+
+				mux.ServeHTTP(w, req)
+
+				assert.Equal(t, http.StatusMethodNotAllowed, w.Code)
+				assert.Equal(t, http.MethodPost, w.Header().Get("Allow"))
+				assert.Equal(t, int64(0), body.reads.Load())
+			})
+		}
+
+		invalidContentTypes := []struct {
+			name   string
+			values []string
+		}{
+			{name: "missing"},
+			{name: "empty", values: []string{""}},
+			{name: "whitespace", values: []string{"   "}},
+			{name: "malformed param", values: []string{"application/json; =bad"}},
+			{name: "malformed trailing param", values: []string{"application/json; charset=utf-8; invalid"}},
+			{name: "text/plain", values: []string{"text/plain"}},
+			{name: "application/yaml", values: []string{"application/yaml"}},
+			{name: "application/octet-stream", values: []string{"application/octet-stream"}},
+			{name: "application/problem+json", values: []string{"application/problem+json"}},
+			{name: "duplicate json and text/plain", values: []string{"application/json", "text/plain"}},
+		}
+
+		for _, tc := range invalidContentTypes {
+			t.Run(ep.name+"/rejects invalid Content-Type "+tc.name+" before size limit", func(t *testing.T) {
+				body := &failOnReadBody{}
+				req := httptest.NewRequest(http.MethodPost, ep.path, io.NopCloser(body))
+				for _, v := range tc.values {
+					req.Header.Add("Content-Type", v)
+				}
+				req.ContentLength = maxRequestBodyBytes + 1
+				w := httptest.NewRecorder()
+
+				ep.handler(w, req)
+
+				assert.Equal(t, http.StatusUnsupportedMediaType, w.Code)
+				assert.Empty(t, w.Header().Get("Allow"))
+				assert.Equal(t, int64(0), body.reads.Load())
+			})
+		}
+
+		validContentTypes := []string{
+			"application/json",
+			"application/json; charset=utf-8",
+			"Application/JSON; charset=UTF-8",
+		}
+
+		for _, ct := range validContentTypes {
+			t.Run(ep.name+"/accepts valid Content-Type "+ct, func(t *testing.T) {
+				req := httptest.NewRequest(http.MethodPost, ep.path, bytes.NewReader(ep.validBody))
+				req.Header.Set("Content-Type", ct)
+				w := httptest.NewRecorder()
+
+				ep.handler(w, req)
+				assert.Equal(t, http.StatusOK, w.Code)
+
+				badReq := httptest.NewRequest(http.MethodPost, ep.path, strings.NewReader("{invalid"))
+				badReq.Header.Set("Content-Type", ct)
+				badW := httptest.NewRecorder()
+				ep.handler(badW, badReq)
+				assert.Equal(t, http.StatusBadRequest, badW.Code)
+
+				overBody := &failOnReadBody{}
+				overReq := httptest.NewRequest(http.MethodPost, ep.path, io.NopCloser(overBody))
+				overReq.Header.Set("Content-Type", ct)
+				overReq.ContentLength = maxRequestBodyBytes + 1
+				overW := httptest.NewRecorder()
+				ep.handler(overW, overReq)
+				assert.Equal(t, http.StatusRequestEntityTooLarge, overW.Code)
+				assert.Equal(t, int64(0), overBody.reads.Load())
+			})
+		}
+	}
+
+	t.Run("rejected mutate requests do not mutate cacheCond state", func(t *testing.T) {
+		stateServer := NewTPUWebhookServer(setupInformer(), setupNodeInformer())
+
+		// Rejected method with valid JSON TPU Pod payload.
+		req405 := httptest.NewRequest(http.MethodPut, "/mutate", bytes.NewReader(legacyPodBody))
+		req405.Header.Set("Content-Type", "application/json")
+		w405 := httptest.NewRecorder()
+		stateServer.Mutate(w405, req405)
+		assert.Equal(t, http.StatusMethodNotAllowed, w405.Code)
+		assert.True(t, stateServer.cacheCond.synced)
+		assert.Empty(t, stateServer.cacheCond.lastAdmitted)
+
+		// Rejected Content-Type with valid JSON TPU Pod payload.
+		req415 := httptest.NewRequest(http.MethodPost, "/mutate", bytes.NewReader(legacyPodBody))
+		req415.Header.Set("Content-Type", "text/plain")
+		w415 := httptest.NewRecorder()
+		stateServer.Mutate(w415, req415)
+		assert.Equal(t, http.StatusUnsupportedMediaType, w415.Code)
+		assert.True(t, stateServer.cacheCond.synced)
+		assert.Empty(t, stateServer.cacheCond.lastAdmitted)
+
+		// Positive control: valid POST mutates cacheCond for the same payload.
+		reqOK := httptest.NewRequest(http.MethodPost, "/mutate", bytes.NewReader(legacyPodBody))
+		reqOK.Header.Set("Content-Type", "application/json")
+		wOK := httptest.NewRecorder()
+		stateServer.Mutate(wOK, reqOK)
+		assert.Equal(t, http.StatusOK, wOK.Code)
+		assert.False(t, stateServer.cacheCond.synced)
+		assert.NotEmpty(t, stateServer.cacheCond.lastAdmitted)
+	})
+
+	t.Run("root probe endpoint continues serving GET without Content-Type", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodGet, "/", nil)
+		w := httptest.NewRecorder()
+		mux.ServeHTTP(w, req)
+		assert.Equal(t, http.StatusOK, w.Code)
+		assert.Equal(t, "kuberay-tpu-webhook", w.Body.String())
+	})
+
+	t.Run("HTTP/2 rejection does not set Connection close", func(t *testing.T) {
+		body := &failOnReadBody{}
+		req := httptest.NewRequest(http.MethodPost, "/mutate", io.NopCloser(body))
+		req.Proto = "HTTP/2.0"
+		req.ProtoMajor = 2
+		req.ProtoMinor = 0
+		req.Header.Set("Content-Type", "text/plain")
+		req.ContentLength = 100
+		w := httptest.NewRecorder()
+
+		server.Mutate(w, req)
+
+		assert.Equal(t, http.StatusUnsupportedMediaType, w.Code)
+		assert.Empty(t, w.Header().Get("Connection"))
+		assert.Equal(t, int64(0), body.reads.Load())
+	})
+
+	t.Run("stalled HTTP/1.1 client gets prompt 405 and 415 and prompt teardown", func(t *testing.T) {
+		const timeout = 5 * time.Second
+		const promptLimit = 2 * time.Second
+
+		var mu sync.Mutex
+		closedChans := make(map[string]chan struct{})
+		closedChanFor := func(addr string) chan struct{} {
+			mu.Lock()
+			defer mu.Unlock()
+			ch, ok := closedChans[addr]
+			if !ok {
+				ch = make(chan struct{})
+				closedChans[addr] = ch
+			}
+			return ch
+		}
+
+		ts := httptest.NewUnstartedServer(mux)
+		ts.Config.ReadTimeout = timeout
+		ts.Config.WriteTimeout = timeout
+		ts.Config.ConnState = func(nc net.Conn, state http.ConnState) {
+			if state == http.StateClosed {
+				mu.Lock()
+				ch, ok := closedChans[nc.RemoteAddr().String()]
+				if !ok {
+					ch = make(chan struct{})
+					closedChans[nc.RemoteAddr().String()] = ch
+				}
+				select {
+				case <-ch:
+				default:
+					close(ch)
+				}
+				mu.Unlock()
+			}
+		}
+		ts.Start()
+		t.Cleanup(ts.Close)
+
+		addr := ts.Listener.Addr().String()
+		cases := []struct {
+			name        string
+			method      string
+			contentType string
+			framing     string
+			wantStatus  int
+			wantAllow   string
+		}{
+			{
+				name:        "oversized Content-Length PUT returns 405",
+				method:      http.MethodPut,
+				contentType: "application/json",
+				framing:     fmt.Sprintf("Content-Length: %d\r\n", maxRequestBodyBytes+1),
+				wantStatus:  http.StatusMethodNotAllowed,
+				wantAllow:   http.MethodPost,
+			},
+			{
+				name:        "oversized Content-Length POST text/plain returns 415",
+				method:      http.MethodPost,
+				contentType: "text/plain",
+				framing:     fmt.Sprintf("Content-Length: %d\r\n", maxRequestBodyBytes+1),
+				wantStatus:  http.StatusUnsupportedMediaType,
+			},
+			{
+				name:        "small Content-Length PUT returns 405",
+				method:      http.MethodPut,
+				contentType: "application/json",
+				framing:     "Content-Length: 100\r\n",
+				wantStatus:  http.StatusMethodNotAllowed,
+				wantAllow:   http.MethodPost,
+			},
+			{
+				name:        "small Content-Length POST text/plain returns 415",
+				method:      http.MethodPost,
+				contentType: "text/plain",
+				framing:     "Content-Length: 100\r\n",
+				wantStatus:  http.StatusUnsupportedMediaType,
+			},
+			{
+				name:        "chunked PUT returns 405",
+				method:      http.MethodPut,
+				contentType: "application/json",
+				framing:     "Transfer-Encoding: chunked\r\n",
+				wantStatus:  http.StatusMethodNotAllowed,
+				wantAllow:   http.MethodPost,
+			},
+			{
+				name:        "chunked POST text/plain returns 415",
+				method:      http.MethodPost,
+				contentType: "text/plain",
+				framing:     "Transfer-Encoding: chunked\r\n",
+				wantStatus:  http.StatusUnsupportedMediaType,
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				conn, err := net.DialTimeout("tcp", addr, time.Second)
+				require.NoError(t, err)
+				defer func() { _ = conn.Close() }()
+				closed := closedChanFor(conn.LocalAddr().String())
+				require.NoError(t, conn.SetDeadline(time.Now().Add(timeout+time.Second)))
+
+				headers := fmt.Sprintf(
+					"%s /mutate HTTP/1.1\r\nHost: %s\r\nContent-Type: %s\r\n%s\r\n",
+					tc.method, addr, tc.contentType, tc.framing,
+				)
+				sentAt := time.Now()
+				_, err = io.WriteString(conn, headers)
+				require.NoError(t, err)
+
+				br := bufio.NewReader(conn)
+				req, err := http.NewRequest(tc.method, "http://"+addr+"/mutate", nil)
+				require.NoError(t, err)
+				resp, err := http.ReadResponse(br, req)
+				respElapsed := time.Since(sentAt)
+				require.NoError(t, err)
+				defer func() { _ = resp.Body.Close() }()
+				_, _ = io.Copy(io.Discard, resp.Body)
+
+				assert.Equal(t, tc.wantStatus, resp.StatusCode)
+				assert.Equal(t, tc.wantAllow, resp.Header.Get("Allow"))
+				assert.True(t, resp.Close, "expected Connection: close for unread body")
+				assert.Less(t, respElapsed, promptLimit, "response stalled for %v", respElapsed)
+
+				// Keep conn open and verify the server closes the write side and exits promptly.
+				require.NoError(t, conn.SetReadDeadline(sentAt.Add(promptLimit)))
+				var buf [1]byte
+				n, eofErr := br.Read(buf[:])
+				assert.Zero(t, n)
+				assert.ErrorIs(t, eofErr, io.EOF, "expected server FIN before ReadTimeout")
+
+				remaining := time.Until(sentAt.Add(promptLimit))
+				if remaining < 0 {
+					remaining = 0
+				}
+				select {
+				case <-closed:
+				case <-time.After(remaining):
+					t.Errorf("server did not close connection within %v (elapsed %v)", promptLimit, time.Since(sentAt))
+				}
+			})
+		}
+
+		for _, method := range []string{http.MethodGet, http.MethodDelete} {
+			t.Run("bodyless HTTP/1.1 "+method+" preserves keep-alive", func(t *testing.T) {
+				conn, err := net.DialTimeout("tcp", addr, time.Second)
+				require.NoError(t, err)
+				defer func() { _ = conn.Close() }()
+				require.NoError(t, conn.SetDeadline(time.Now().Add(promptLimit)))
+
+				br := bufio.NewReader(conn)
+				rawReq := fmt.Sprintf("%s /mutate HTTP/1.1\r\nHost: %s\r\n\r\n", method, addr)
+				_, err = io.WriteString(conn, rawReq)
+				require.NoError(t, err)
+
+				req, err := http.NewRequest(method, "http://"+addr+"/mutate", nil)
+				require.NoError(t, err)
+				resp, err := http.ReadResponse(br, req)
+				require.NoError(t, err)
+				_, _ = io.Copy(io.Discard, resp.Body)
+				_ = resp.Body.Close()
+
+				assert.Equal(t, http.StatusMethodNotAllowed, resp.StatusCode)
+				assert.Equal(t, http.MethodPost, resp.Header.Get("Allow"))
+				assert.False(t, resp.Close, "bodyless request should keep connection alive")
+				assert.Empty(t, resp.Header.Get("Connection"))
+
+				// Verify the same connection remains usable for a subsequent probe request.
+				_, err = io.WriteString(conn, fmt.Sprintf("GET / HTTP/1.1\r\nHost: %s\r\n\r\n", addr))
+				require.NoError(t, err)
+				probeReq, err := http.NewRequest(http.MethodGet, "http://"+addr+"/", nil)
+				require.NoError(t, err)
+				probeResp, err := http.ReadResponse(br, probeReq)
+				require.NoError(t, err)
+				_, _ = io.Copy(io.Discard, probeResp.Body)
+				_ = probeResp.Body.Close()
+				assert.Equal(t, http.StatusOK, probeResp.StatusCode)
+			})
+		}
 	})
 }
